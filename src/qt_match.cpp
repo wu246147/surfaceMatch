@@ -4,6 +4,9 @@
 #include <QCheckBox>
 #include "gpu_nearest.h"
 #include <QStackedWidget>
+#include <QSplitter>
+#include <QFontDatabase>
+#include <QScrollArea>
 #include "ppf_match.h"
 #include <QDoubleSpinBox>
 #include <QDir>
@@ -11,6 +14,8 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QDateTime>
+#include <memory>
 #include <QFormLayout>
 #include <QGraphicsPixmapItem>
 #include <QGraphicsScene>
@@ -73,11 +78,17 @@ struct Camera {
     double cy = 0; ///< 主点纵坐标，单位像素。
 };
 
+/** @brief 每个窗口或批处理独立持有的模板准备结果，由单个后台任务串行更新。 */
+struct ModelCache;
+
 /** @brief 保存一次几何匹配的独立输入快照。
  * @details GUI 线程填写后按值传给工作线程，不共享控件状态。输入路径只读，输出路径可写；
  * 深度范围、体素大小及对应距离统一使用毫米，depthRatio 为每个原始深度值对应的毫米数。
  * pixelStep 和 iterations 必须为正，数值约束由 runMatch 复核。 */
 struct MatchOptions {
+    bool useCloud = false; ///< 直接读取毫米制场景点云，跳过相机和图像处理。
+    bool filterCloudZ = false; ///< 仅对 PLY 可选，启用时按场景坐标系 Z 闭区间裁剪。
+    QString scenePly; ///< 点云模式下必填的场景文件。
     QString intrinsics; ///< 相机内参文本路径。
     QString model; ///< 模板 PLY 点云路径，点坐标须为毫米。
     QString rgb; ///< 与深度图逐像素对齐的场景彩色图路径。
@@ -92,6 +103,8 @@ struct MatchOptions {
     int iterations = 2000; ///< 全局 RANSAC 的最大迭代次数。
     bool usePpf = false; ///< true 时使用 PPF、GICP 和 RICP 独立流程。
     PpfOptions ppf; ///< 新算法专用配置快照。
+    bool createOnly = false; ///< 仅准备模板，不读取相机内参和场景。
+    std::shared_ptr<ModelCache> cache; ///< 窗口或批次独有的缓存；调用方保证同一时刻只有一个任务使用。
 };
 
 using Cloud = pcl::PointCloud<pcl::PointXYZ>;
@@ -103,6 +116,9 @@ using Features = pcl::PointCloud<pcl::FPFHSignature33>;
  * 不能代替对投影图和点云图的人工核验。点数分别记录输入、粗体素、精体素和限点阶段；
  * error 非空表示计算或写盘失败。 */
 struct MatchResult {
+    bool createdOnly = false; ///< 本次任务仅创建模板，未产生场景位姿。
+    bool modelReused = false; ///< 本次查找复用了已完成的模板预计算。
+    qint64 prepareMs = 0; ///< 获取模板的耗时，含文件状态检查及必要时的重建，毫秒。
     QString error; ///< 失败原因；空字符串表示流程完成。
     QString method; ///< 当前候选位姿采用的算法。
     QString overlay; ///< 结果叠加图路径。
@@ -121,6 +137,7 @@ struct MatchResult {
     double coarseVoxelMm = 0; ///< 粗点云体素边长，单位毫米，对应用户输入。
     double fineVoxelMm = 0; ///< 精点云体素边长，单位毫米；PPF 模式最多为 2。
     int inliers = 0; ///< 位姿变换后落在距离阈值内的模板点数。
+    std::vector<surface_match::Match> matches; ///< 按覆盖率降序保存的 PPF 候选，首项用于原有单目标显示。
     double inlierFraction = 0; ///< 内点数相对于模板点数的比例。
     double rmse = std::numeric_limits<double>::infinity(); ///< 内点最近邻距离的均方根，单位毫米。
     bool qualityAccepted = false; ///< 几何指标是否达到启发式筛选标准。
@@ -175,7 +192,7 @@ Cloud::Ptr depthToCloud(const cv::Mat& depth, const Camera& camera, const MatchO
         const auto* row = depth.ptr<unsigned short>(y);
         for (int x = 0; x < depth.cols; x += options.pixelStep) {
             const double z = row[x] * options.depthRatio;
-            if (z < options.zMin || z > options.zMax) continue;
+            if (!row[x] || z < options.zMin || z > options.zMax) continue;
             cloud->push_back(pcl::PointXYZ(static_cast<float>((x-camera.cx)*z/camera.fx),
                                            static_cast<float>((y-camera.cy)*z/camera.fy),
                                            static_cast<float>(z)));
@@ -232,6 +249,74 @@ Features::Ptr computeFeatures(const Cloud::ConstPtr& cloud, double voxel) {
     return features;
 }
 
+/** @brief 保存最近一次成功创建的模板和用于判断复用条件的参数。
+ * @details 由一个窗口或批处理独占，串行准备及查找。粗细点云和索引通过共享指针管理，
+ * 新模型完整构建成功后才替换旧模型。场景、候选位姿与优化器均在查找时独立生成。 */
+struct ModelCache {
+    QString path; ///< 模板规范绝对路径。
+    qint64 size = 0; ///< 模板文件字节数。
+    qint64 modified = 0; ///< 模板修改时间，毫秒时间戳。
+    double voxel = 0; ///< 粗体素边长，毫米。
+    int samples = 0; ///< PPF 模板参考点数量上限。
+    double angle = 0; ///< PPF 角度量化步长，度。
+    int sourcePoints = 0; ///< 有限模板点数。
+    size_t coarseCount = 0; ///< 粗体素限点前点数。
+    size_t fineCount = 0; ///< 精体素限点前点数。
+    Cloud::ConstPtr coarse; ///< 粗匹配模板，最多 7000 点。
+    Cloud::ConstPtr fine; ///< 精配准模板，FPFH 模式复用粗模板。
+    std::shared_ptr<const PpfModel> ppf; ///< PPF 模式专用只读点对索引。
+    Features::Ptr features; ///< FPFH 模式专用描述子，首次需要全局配准时建立。
+};
+
+/** @brief 准备模板点云和特征；命中缓存时仅校验文件元数据及建模参数。
+ * @param options 模板文件及当前算法参数，体素单位毫米，PPF 角度单位度。
+ * @param cache 当前窗口或批处理持有的独立模型，调用方须串行访问。
+ * @return true 表示直接复用，false 表示成功创建新模板。
+ * @throws std::runtime_error 文件不可用、点数不足、创建中源文件发生变化或特征构建失败。
+ * @note 显式 Create 总是重新构建，可覆盖保留原文件时间和大小的原地修改。 */
+bool prepareModel(const MatchOptions& options, ModelCache& cache) {
+    const QFileInfo info(options.model);
+    if (!info.isFile() || !info.isReadable()) throw std::runtime_error("模板文件不存在或不可读");
+    const QString path = info.canonicalFilePath();
+    const qint64 modified = info.lastModified().toMSecsSinceEpoch();
+    const qint64 bytes = info.size();
+    if (!options.createOnly && cache.coarse && cache.path == path && cache.size == bytes &&
+        cache.modified == modified && cache.voxel == options.voxel &&
+        options.usePpf == static_cast<bool>(cache.ppf) &&
+        (!options.usePpf || (cache.samples == options.ppf.modelSamples && cache.angle == options.ppf.angle)))
+        return true;
+    ModelCache next;
+    next.path = path;
+    next.size = bytes;
+    next.modified = modified;
+    next.voxel = options.voxel;
+    next.samples = options.ppf.modelSamples;
+    next.angle = options.ppf.angle;
+    Cloud::Ptr raw(new Cloud);
+    if (pcl::io::loadPLYFile<pcl::PointXYZ>(path.toLocal8Bit().constData(), *raw) < 0 || raw->empty())
+        throw std::runtime_error("PLY 模型读取失败或为空");
+    Cloud::Ptr finite(new Cloud);
+    finite->reserve(raw->size());
+    for (const auto& p : *raw)
+        if (pcl::isFinite(p)) finite->push_back(p);
+    next.sourcePoints = static_cast<int>(finite->size());
+    if (finite->size() < 100) throw std::runtime_error("模板有效点数不足");
+    next.coarse = downsample(finite, options.voxel, 7000, &next.coarseCount);
+    next.fineCount = next.coarseCount;
+    next.fine = options.usePpf
+        ? downsample(finite, std::min(options.voxel, 2.0), 30000, &next.fineCount) : next.coarse;
+    if (next.fine->size() < 100 || next.coarse->size() < 20)
+        throw std::runtime_error("模板降采样后点数过少，请减小体素尺寸");
+    if (options.usePpf)
+        next.ppf = createPpfModel(next.coarse, next.fine, options.voxel, options.ppf);
+    else if (options.createOnly)
+        next.features = computeFeatures(next.coarse, options.voxel);
+    const QFileInfo after(options.model);
+    if (after.canonicalFilePath() != path || after.size() != bytes || after.lastModified().toMSecsSinceEpoch() != modified)
+        throw std::runtime_error("创建期间模型文件已变化，请重新创建");
+    cache = std::move(next);
+    return false;
+}
 /** @brief 统计给定位姿下模型点到场景点的最近邻支持率和均方根距离。
  * @param model 已降采样的模型点云。
  * @param sceneKd 为场景点云建立的最近邻索引，调用期间保持有效。
@@ -282,12 +367,13 @@ Eigen::Matrix4f refineIcp(const Cloud::ConstPtr& model, const Cloud::ConstPtr& s
  * @param model 降采样模型点云。
  * @param scene 降采样场景点云。
  * @param voxel 体素边长，毫米，用于设置特征半径与对应点阈值。
+ * @param modelFeatures 与模板点序一致的描述子，由当前模板缓存持有。
  * @param iterations RANSAC 最大迭代次数，必须为正。
  * @param pose 输出模型到场景变换，仅成功时写入。
  * @return 算法找到候选位姿且收敛时为 true。 */
 bool globalAlign(const Cloud::ConstPtr& model, const Cloud::ConstPtr& scene,
-                 double voxel, int iterations, Eigen::Matrix4f& pose) {
-    const auto modelFeatures = computeFeatures(model, voxel);
+                 double voxel, const Features::ConstPtr& modelFeatures, int iterations, Eigen::Matrix4f& pose) {
+
     const auto sceneFeatures = computeFeatures(scene, voxel);
     pcl::SampleConsensusPrerejective<pcl::PointXYZ, pcl::PointXYZ, pcl::FPFHSignature33> aligner;
     aligner.setInputSource(model);
@@ -307,15 +393,15 @@ bool globalAlign(const Cloud::ConstPtr& model, const Cloud::ConstPtr& scene,
     return true;
 }
 
-/** @brief 将匹配结果写为 JSON，并保存场景点云、变换后的模型及 RGB 投影图。
+/** @brief 将匹配结果写为 JSON，并保存场景点云、变换后的模型及图像模式下的 RGB 投影图。
  * @details JSON 记录位姿、几何质量、各阶段点数及写盘前的计算耗时；
  * 场景点云是精配准和显示使用的降采样点云。
  * @param options 包含输出目录及原始文件路径的输入快照。
- * @param camera 与场景 RGB/深度图匹配的内参。
- * @param rgb 场景彩色图，调用期间有效。
+ * @param camera 与场景图像匹配的内参，点云模式忽略。
+ * @param rgb 场景彩色图，调用期间有效，点云模式允许为空。
  * @param model 模型降采样点云。
  * @param scene 场景降采样点云。
- * @param result 含位姿与质量指标的结果；函数会填入投影图路径。
+ * @param result 含位姿与质量指标的结果；仅图像模式填入投影图路径。
  * @throws std::runtime_error 输出目录或文件写入失败时抛出。 */
 void saveOutputs(const MatchOptions& options, const Camera& camera, const cv::Mat& rgb,
                  const Cloud::ConstPtr& model, const Cloud::ConstPtr& scene, MatchResult& result) {
@@ -331,17 +417,19 @@ void saveOutputs(const MatchOptions& options, const Camera& camera, const cv::Ma
     result.alignedModel.reset(new Cloud(aligned));
     if (pcl::io::savePLYFileBinary(alignedPath.toLocal8Bit().constData(), aligned) < 0)
         throw std::runtime_error("配准模型写入失败");
-    cv::Mat overlay = rgb.clone();
-    for (const auto& point : aligned) {
-        if (point.z <= 0) continue;
-        const int u = cvRound(camera.fx * point.x / point.z + camera.cx);
-        const int v = cvRound(camera.fy * point.y / point.z + camera.cy);
-        if (u >= 0 && v >= 0 && u < overlay.cols && v < overlay.rows)
-            cv::circle(overlay, cv::Point(u, v), 2, cv::Scalar(0, 255, 0), -1);
+    if (!options.useCloud) {
+        cv::Mat overlay = rgb.clone();
+        for (const auto& point : aligned) {
+            if (point.z <= 0) continue;
+            const int u = cvRound(camera.fx * point.x / point.z + camera.cx);
+            const int v = cvRound(camera.fy * point.y / point.z + camera.cy);
+            if (u >= 0 && v >= 0 && u < overlay.cols && v < overlay.rows)
+                cv::circle(overlay, cv::Point(u, v), 2, cv::Scalar(0, 255, 0), -1);
+        }
+        result.overlay = dir.filePath("overlay.png");
+        if (!cv::imwrite(result.overlay.toLocal8Bit().constData(), overlay))
+            throw std::runtime_error("投影图写入失败");
     }
-    result.overlay = dir.filePath("overlay.png");
-    if (!cv::imwrite(result.overlay.toLocal8Bit().constData(), overlay))
-        throw std::runtime_error("投影图写入失败");
     cv::FileStorage file(dir.filePath("pose.json").toLocal8Bit().constData(),
                          cv::FileStorage::WRITE | cv::FileStorage::FORMAT_JSON);
     if (!file.isOpened()) throw std::runtime_error("位姿文件写入失败");
@@ -351,8 +439,20 @@ void saveOutputs(const MatchOptions& options, const Camera& camera, const cv::Ma
     file << "T_scene_from_model" << pose;
     file << "translation_unit" << "mm";
     file << "method" << result.method.toStdString();
+    file << "model_reused" << result.modelReused;
+    file << "model_prepare_ms" << static_cast<double>(result.prepareMs);
     file << "inliers" << result.inliers;
     file << "inlier_fraction" << result.inlierFraction;
+    file << "score" << result.inlierFraction;
+    if (!result.matches.empty()) {
+        file << "matches" << "[";
+        for (const auto& item : result.matches) {
+            for (int row = 0; row < 4; ++row)
+                for (int col = 0; col < 4; ++col) pose.at<float>(row, col) = item.pose(row, col);
+            file << "{" << "pose" << pose << "score" << item.score << "rmse_mm" << item.rmse << "}";
+        }
+        file << "]";
+    }
     file << "rmse_mm" << result.rmse;
     file << "quality_accepted" << result.qualityAccepted;
     file << "source_model_points" << result.sourceModelPoints;
@@ -374,12 +474,12 @@ void saveOutputs(const MatchOptions& options, const Camera& camera, const cv::Ma
 }
 
 /** @brief 在后台线程读取指定文件、生成场景点云并完成几何匹配。
- * @details 使用单调时钟统计读取数据、点云生成、点云匹配和结果保存阶段。
- * 同时记录像素取样、粗细体素和随机限点后的实际数量。FPFH 模式沿用原有 ICP 与
+ * @details 创建阶段只处理模板。查找阶段校验模板缓存，记录模板准备、读取数据、点云生成、点云匹配和保存耗时。
+ * 场景来自深度反投影或毫米制 PLY，后者无需内参，在体素化前按需过滤 Z，避免背景占用有限的采样名额。记录有效输入、粗细体素和随机限点后的实际数量。FPFH 模式沿用原有 ICP 与
  * 全局候选逻辑；PPF 模式使用粗点云全局搜索，再使用细点云精修。
  * @param options 界面参数的值拷贝，工作期间不读取任何 GUI 控件。
  * @return 含输出路径与质量指标的结果；失败时 error 提供原因。
- * @note 函数只读输入文件，只向 options.output 写入结果；可在工作线程调用。 */
+ * @note 同一缓存必须串行访问。仅查找成功时向 options.output 写入结果，创建模型期间无需场景输入。 */
 MatchResult runMatch(const MatchOptions& options) {
     MatchResult result;
     result.outputDirectory = options.output;
@@ -393,49 +493,74 @@ MatchResult runMatch(const MatchOptions& options) {
         previousMs = currentMs;
     };
     try {
-        if (options.depthRatio <= 0 || options.zMin >= options.zMax || options.voxel <= 0 ||
-            options.maxDistance <= 0 || options.pixelStep < 1 || options.iterations < 1)
+        if (!(options.voxel > 0) || !std::isfinite(options.voxel) || (!options.createOnly &&
+            (((!options.useCloud || options.filterCloudZ) &&
+              (!std::isfinite(options.zMin) || !std::isfinite(options.zMax) || options.zMin >= options.zMax)) ||
+             (!options.useCloud && (options.depthRatio <= 0 || options.pixelStep < 1)) || options.maxDistance <= 0 || options.iterations < 1)))
+
             throw std::runtime_error("请检查深度比例、范围及匹配参数");
-        const Camera camera = readCamera(options.intrinsics);
-        const cv::Mat rgb = readImage(options.rgb, cv::IMREAD_COLOR);
-        const cv::Mat depth = readImage(options.depth, cv::IMREAD_UNCHANGED);
-        if (rgb.empty() || depth.empty() || rgb.size() != depth.size())
-            throw std::runtime_error("RGB 或深度图读取失败，或两张图尺寸不一致");
-        Cloud::Ptr rawModel(new Cloud);
-        if (pcl::io::loadPLYFile<pcl::PointXYZ>(options.model.toLocal8Bit().constData(), *rawModel) < 0 ||
-            rawModel->empty()) throw std::runtime_error("PLY 模型读取失败或为空");
-        Cloud::Ptr finiteModel(new Cloud);
-        finiteModel->reserve(rawModel->size());
-        for (const auto& p : *rawModel)
-            if (pcl::isFinite(p)) finiteModel->push_back(p);
+        ModelCache localCache;
+        ModelCache& prepared = options.cache ? *options.cache : localCache;
+        result.modelReused = prepareModel(options, prepared);
+        result.prepareMs = timer.elapsed();
+        recordStage(result.modelReused ? "复用模型" : "创建模型");
+        result.sourceModelPoints = prepared.sourcePoints;
+        result.coarseModelVoxelPoints = static_cast<int>(prepared.coarseCount);
+        result.fineModelVoxelPoints = static_cast<int>(prepared.fineCount);
+        const auto& coarseModel = prepared.coarse;
+        const auto& model = prepared.fine;
+        result.coarseModelPoints = static_cast<int>(coarseModel->size());
+        result.modelPoints = static_cast<int>(model->size());
+        if (options.createOnly) {
+            result.createdOnly = true;
+            result.processingMs = result.totalMs = timer.elapsed();
+            return result;
+        }
+        Camera camera{};
+        cv::Mat rgb, depth;
+        Cloud::Ptr rawScene;
+        if (options.useCloud) {
+            rawScene.reset(new Cloud);
+            if (options.scenePly.trimmed().isEmpty() ||
+                pcl::io::loadPLYFile<pcl::PointXYZ>(options.scenePly.toLocal8Bit().constData(), *rawScene) < 0)
+                throw std::runtime_error("请检查场景 PLY 路径和文件格式");
+            // 原地压缩，避免为百万级场景额外复制整帧。先裁剪背景，再让粗配准和精配准共用同一范围。
+            std::size_t count = 0;
+            for (const auto& point : *rawScene)
+                if (pcl::isFinite(point) && (!options.filterCloudZ ||
+                    (point.z >= static_cast<float>(options.zMin) && point.z <= static_cast<float>(options.zMax))))
+                    (*rawScene)[count++] = point;
+            if (count < 100) throw std::runtime_error("场景 PLY 有效点数不足 100，请检查 Z 范围和点云单位（毫米）");
+            rawScene->resize(count);
+            rawScene->is_dense = true;
+        } else {
+            camera = readCamera(options.intrinsics);
+            rgb = readImage(options.rgb, cv::IMREAD_COLOR);
+            depth = readImage(options.depth, cv::IMREAD_UNCHANGED);
+            if (rgb.empty() || depth.empty() || rgb.size() != depth.size())
+                throw std::runtime_error("RGB 或深度图读取失败，或两张图尺寸不一致");
+        }
+
         recordStage("读取数据");
-        result.sourceModelPoints = static_cast<int>(finiteModel->size());
         result.coarseVoxelMm = options.voxel;
         result.fineVoxelMm = options.usePpf ? std::min(options.voxel, 2.0) : options.voxel;
-        std::size_t coarseModelVoxelPoints = 0;
-        const auto coarseModel = downsample(finiteModel, options.voxel, 7000, &coarseModelVoxelPoints);
-        const auto rawScene = depthToCloud(depth, camera, options);
+        if (!options.useCloud) rawScene = depthToCloud(depth, camera, options);
         result.sampledScenePoints = static_cast<int>(rawScene->size());
         std::size_t coarseSceneVoxelPoints = 0;
         const auto coarseScene = downsample(rawScene, options.voxel, 12000, &coarseSceneVoxelPoints);
-        result.coarseModelVoxelPoints = static_cast<int>(coarseModelVoxelPoints);
+
         result.coarseSceneVoxelPoints = static_cast<int>(coarseSceneVoxelPoints);
-        result.coarseModelPoints = static_cast<int>(coarseModel->size());
         result.coarseScenePoints = static_cast<int>(coarseScene->size());
         // PPF 粗配准后使用更高密度的几何点云精修并输出。
-        std::size_t fineModelVoxelPoints = coarseModelVoxelPoints;
+
         std::size_t fineSceneVoxelPoints = coarseSceneVoxelPoints;
-        const auto model = options.usePpf
-            ? downsample(finiteModel, std::min(options.voxel, 2.0), 30000, &fineModelVoxelPoints)
-            : coarseModel;
         const auto scene = options.usePpf
             ? downsample(rawScene, std::min(options.voxel, 2.0), 60000, &fineSceneVoxelPoints)
             : coarseScene;
-        result.fineModelVoxelPoints = static_cast<int>(fineModelVoxelPoints);
+
         result.fineSceneVoxelPoints = static_cast<int>(fineSceneVoxelPoints);
         if (model->size() < 100 || scene->size() < 100)
             throw std::runtime_error("降采样后点数过少，请减小体素尺寸");
-        result.modelPoints = static_cast<int>(model->size());
         result.scenePoints = static_cast<int>(scene->size());
         recordStage("生成点云");
         pcl::KdTreeFLANN<pcl::PointXYZ> kd;
@@ -446,8 +571,13 @@ MatchResult runMatch(const MatchOptions& options) {
         double fraction = 0;
         const double scoreDistance = options.usePpf ? options.ppf.distance : options.maxDistance;
         if (options.usePpf) {
-            best = matchPpfGicpRicp(coarseModel, coarseScene, model, scene, options.voxel, options.ppf);
-            fraction = scorePose(model, kd, best, scoreDistance, inliers, rmse);
+            result.matches = surface_match::find(*prepared.ppf, coarseScene, scene, options.ppf, 0);
+            if (result.matches.empty()) throw std::runtime_error("PPF 未找到有效目标");
+            const auto& first = result.matches.front();
+            best = first.pose;
+            fraction = first.score;
+            inliers = first.inliers;
+            rmse = first.rmse;
             result.method = options.ppf.useGpu ? "PPF + GICP + RICP (CUDA)" : "PPF + GICP + RICP";
         } else {
             best = refineIcp(model, scene, Eigen::Matrix4f::Identity(), options.maxDistance);
@@ -456,7 +586,9 @@ MatchResult runMatch(const MatchOptions& options) {
             // 局部 ICP 可能贴合夹具或机械臂；覆盖不足时继续寻找全局候选。
             if (fraction < 0.6) {
                 Eigen::Matrix4f global;
-                if (globalAlign(model, scene, options.voxel, options.iterations, global)) {
+                // 首次确实需要全局搜索时才为自动加载的 FPFH 模板补算描述子。
+                if (!prepared.features) prepared.features = computeFeatures(model, options.voxel);
+                if (globalAlign(model, scene, options.voxel, prepared.features, options.iterations, global)) {
                     const auto refined = refineIcp(model, scene, global, options.maxDistance);
                     int globalInliers = 0;
                     double globalRmse = 0;
@@ -496,10 +628,10 @@ MatchResult runMatch(const MatchOptions& options) {
  * 鼠标左键拖动旋转，滚轮缩放；绘制仅发生在 GUI 线程，不修改原始点云。 */
 class PointCloudView : public QWidget {
 public:
-    /** @brief 创建点云视图。
-     * @param parent Qt 父控件，可为空。 */
+    /** @brief 在界面线程创建支持鼠标跟踪的点云视图，为底部日志保留可调空间。
+     * @param parent Qt 父控件，可为空，加入布局后由所属页面管理生命周期。 */
     explicit PointCloudView(QWidget* parent = nullptr) : QWidget(parent) {
-        setMinimumHeight(480);
+        setMinimumHeight(240);
         setMouseTracking(true);
     }
 
@@ -669,27 +801,52 @@ class MatchWindow : public QWidget {
 public:
     /** @brief 创建控件、恢复上次参数并连接异步任务与保存信号。
      * @details 将点云生成和两种独立的点云匹配参数分组，算法下拉框切换参数页，
-     * 建立三个结果页签、耗时栏和点数栏；
+     * 左侧滚动区显示参数及最佳位姿，右侧在点云模式下仅启用三维页签，底部横跨两栏显示统计和日志。
+     * 在界面线程建立嵌套分隔条，允许独立调整参数宽度和日志高度。
      * 后台任务只接收参数快照，避免工作线程访问 GUI 控件。
      * @param parent Qt 父控件，可为空；由 Qt 负责子控件生命周期。 */
     explicit MatchWindow(QWidget* parent = nullptr) : QWidget(parent) {
         setWindowTitle("RGB-D 点云匹配测试");
-        resize(1120, 860);
-        auto* root = new QVBoxLayout(this);
+        resize(1280, 800);
+        auto* layout = new QVBoxLayout(this);
+        auto* vertical = new QSplitter(Qt::Vertical);
+        layout->addWidget(vertical);
+        vertical->setChildrenCollapsible(false);
+        auto* workspace = new QSplitter(Qt::Horizontal);
+        workspace->setChildrenCollapsible(false);
+        vertical->addWidget(workspace);
+
+        auto* scroll = new QScrollArea;
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setMinimumWidth(320);
+        auto* parameters = new QWidget;
+        auto* root = new QVBoxLayout(parameters);
+        root->setContentsMargins(0, 0, 6, 0);
+        scroll->setWidget(parameters);
+        workspace->addWidget(scroll);
         auto* form = new QGridLayout;
         root->addLayout(form);
-        addPathRow(form, 0, "相机内参", intrinsics_, "Text (*.txt);;All files (*)");
-        addPathRow(form, 1, "PLY 模型", model_, "PLY (*.ply);;All files (*)");
-        addPathRow(form, 2, "场景 RGB", rgb_, "Images (*.bmp *.png *.jpg *.tif *.tiff)");
-        addPathRow(form, 3, "场景深度", depth_, "Depth (*.tif *.tiff *.png)");
-        addPathRow(form, 4, "输出目录", output_, "");
+        inputMode_ = new QComboBox;
+        inputMode_->addItems({"RGB + 深度图", "直接读取 PLY 点云"});
+        form->addWidget(new QLabel("场景来源"), 0, 0);
+        form->addWidget(inputMode_, 0, 1, 1, 2);
+        addPathRow(form, 5, "场景 PLY", scenePly_, "PLY (*.ply)");
+        addPathRow(form, 1, "相机内参", intrinsics_, "Text (*.txt);;All files (*)");
+        addPathRow(form, 2, "PLY 模型", model_, "PLY (*.ply);;All files (*)");
+        addPathRow(form, 3, "场景 RGB", rgb_, "Images (*.bmp *.png *.jpg *.tif *.tiff)");
+        addPathRow(form, 4, "场景深度", depth_, "Depth (*.tif *.tiff *.png)");
+        addPathRow(form, 6, "输出目录", output_, "");
         auto* cloudParameters = new QGroupBox("点云生成参数（距离单位：毫米）");
         auto* cloudGrid = new QGridLayout(cloudParameters);
         depthRatio_ = addDouble(cloudGrid, 0, 0, "ratio_z（毫米/原始值）", 0.1, 0.0001, 1000, 4);
-        zMin_ = addDouble(cloudGrid, 0, 2, "最小深度", 1900, 0, 100000, 1);
-        zMax_ = addDouble(cloudGrid, 1, 0, "最大深度", 2700, 0, 100000, 1);
+        zMin_ = addDouble(cloudGrid, 0, 2, "最小 Z (mm)", 1900, -100000, 100000, 1);
+        zMax_ = addDouble(cloudGrid, 1, 0, "最大 Z (mm)", 2700, -100000, 100000, 1);
         pixelStep_ = addInteger(cloudGrid, 1, 2, "像素采样步长", 4, 1, 100);
         pixelStep_->setToolTip("深度图每隔多少个像素取一个三维点；不直接参与 FPFH 计算。");
+        filterCloudZ_ = new QCheckBox("按 Z 范围过滤 PLY");
+        cloudGrid->addWidget(filterCloudZ_, 0, 0, 1, 2);
+        connect(filterCloudZ_, &QCheckBox::toggled, this, [this] { queueSettingsSave(); });
         voxel_ = addDouble(cloudGrid, 2, 0, "体素边长", 6, 0.1, 1000, 1);
         voxel_->setToolTip("用于点云降采样，并联动两种算法的法向和全局搜索尺度。");
         root->addWidget(cloudParameters);
@@ -734,17 +891,43 @@ public:
         connect(algorithm_, QOverload<int>::of(&QComboBox::currentIndexChanged), parameterStack, &QStackedWidget::setCurrentIndex);
         connect(algorithm_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
                 [this] { queueSettingsSave(); });
-        run_ = new QPushButton("生成点云并匹配");
-        root->addWidget(run_);
+        auto* actions = new QHBoxLayout;
+        create_ = new QPushButton("创建模型（Create）");
+        create_->setObjectName("createModel");
+        create_->setToolTip("预计算模板点云和特征。强制重新读取当前模板，无需场景图像。");
+        run_ = new QPushButton("查找模型（Find）");
+        run_->setObjectName("findModel");
+        run_->setToolTip("复用已创建的模型，首次查找或建模参数变化时自动创建。");
+        actions->addWidget(create_);
+        actions->addWidget(run_);
+        root->addLayout(actions);
+        auto* poseGroup = new QGroupBox("最高分位姿（模板 → 场景，平移单位 mm）");
+        auto* poseLayout = new QVBoxLayout(poseGroup);
+        poseStatus_ = new QLabel("暂无位姿");
+        poseStatus_->setTextFormat(Qt::PlainText);
+        poseStatus_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        poseStatus_->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+        poseLayout->addWidget(poseStatus_);
+        root->addWidget(poseGroup);
+        root->addStretch();
+
+        auto* diagnostics = new QWidget;
+        auto* bottom = new QVBoxLayout(diagnostics);
+        bottom->setContentsMargins(0, 4, 0, 0);
+        vertical->addWidget(diagnostics);
         timingStatus_ = new QLabel("耗时统计：尚未运行");
         timingStatus_->setWordWrap(true);
         timingStatus_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        root->addWidget(timingStatus_);
+        bottom->addWidget(timingStatus_);
         cloudCountStatus_ = new QLabel("点数统计：尚未运行");
         cloudCountStatus_->setWordWrap(true);
         cloudCountStatus_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        root->addWidget(cloudCountStatus_);
+        bottom->addWidget(cloudCountStatus_);
         tabs_ = new QTabWidget;
+        scoreStatus_ = new QLabel("最高匹配得分：--");
+        scoreStatus_->setStyleSheet("font-size: 15px; font-weight: bold; padding: 0 8px;");
+        scoreStatus_->setToolTip("当前最佳位姿命中的精采样模板点占比，是否通过初筛还需结合 RMSE。");
+        tabs_->setCornerWidget(scoreStatus_, Qt::TopRightCorner);
         pointView_ = new PointCloudView;
         auto* cloudPage = new QWidget;
         auto* cloudLayout = new QVBoxLayout(cloudPage);
@@ -771,14 +954,20 @@ public:
         depthLayout->addWidget(depthView_, 1);
         depthLayout->addWidget(depthStatus_);
         tabs_->addTab(depthPage, "深度图");
-        root->addWidget(tabs_, 1);
+        tabs_->setMinimumWidth(400);
+        workspace->addWidget(tabs_);
         log_ = new QPlainTextEdit;
         log_->setReadOnly(true);
-        log_->setMaximumHeight(150);
-        root->addWidget(log_);
+        bottom->addWidget(log_, 1);
+        // 窗口放大时优先扩展图像，保留用户拖动后的参数宽度和日志高度。
+        workspace->setStretchFactor(1, 1);
+        workspace->setSizes({500, 750});
+        vertical->setStretchFactor(0, 1);
+        vertical->setSizes({610, 160});
         saveTimer_.setSingleShot(true);
         connect(&saveTimer_, &QTimer::timeout, this, [this] { saveSettings(); });
-        connect(run_, &QPushButton::clicked, this, [this] { startMatch(); });
+        connect(create_, &QPushButton::clicked, this, [this] { startMatch(true); });
+        connect(run_, &QPushButton::clicked, this, [this] { startMatch(false); });
         connect(&watcher_, &QFutureWatcher<MatchResult>::finished, this, [this] { finishMatch(); });
         rgbView_->setPixelCallback([this](int x, int y) {
             if (x >= 0 && y >= 0 && x < rgbImage_.width() && y < rgbImage_.height()) {
@@ -811,10 +1000,36 @@ public:
                 this, [this] { updateFpfhInfo(); });
         connect(zMin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this] { showDepth(); });
         connect(zMax_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this] { showDepth(); });
+        // 只切换输入控件，两个来源共用模板、体素参数和配准算法。
+        auto updateInput = [this, form, cloudGrid] {
+            const bool cloud = inputMode_->currentIndex() == 1;
+            for (int row : {1, 3, 4, 5})
+                for (int col = 0; col < 3; ++col)
+                    if (auto* item = form->itemAtPosition(row, col))
+                        if (item->widget()) item->widget()->setVisible(cloud == (row == 5));
+            for (int i = 0; i < cloudGrid->count(); ++i) {
+                int row, col, height, width;
+                cloudGrid->getItemPosition(i, &row, &col, &height, &width);
+                if (auto* widget = cloudGrid->itemAt(i)->widget()) {
+                    if (widget == filterCloudZ_) widget->setVisible(cloud);
+                    else if ((row == 0 && col < 2) || (row == 1 && col >= 2))
+                        widget->setVisible(!cloud);
+                    else if (row < 2)
+                        widget->setEnabled(!cloud || filterCloudZ_->isChecked());
+                }
+            }
+            if (cloud) tabs_->setCurrentIndex(0);
+            tabs_->setTabEnabled(1, !cloud);
+            tabs_->setTabEnabled(2, !cloud);
+            if (!cloud) { showImage(rgb_->text()); showDepth(); }
+        };
         loadSettings();
+        updateInput();
+        connect(filterCloudZ_, &QCheckBox::toggled, this, updateInput);
+        connect(inputMode_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this, updateInput] { updateInput(); queueSettingsSave(); });
         updateFpfhInfo();
-        showImage(rgb_->text());
-        showDepth();
+
     }
 
 protected:
@@ -833,6 +1048,8 @@ protected:
 private:
     // 控件由 Qt 父子对象关系释放；这些非拥有指针仅在窗口生命周期内使用。
     /** 内参、模板、场景彩色图、场景深度图和输出路径输入框，顺序与名称一致。 */
+    QComboBox* inputMode_ = nullptr; ///< 选择图像反投影或直接读取场景点云。
+    QLineEdit* scenePly_ = nullptr; ///< 独立保存场景路径，切换来源时保留原图像路径。
     QLineEdit *intrinsics_ = nullptr, *model_ = nullptr, *rgb_ = nullptr,
               *depth_ = nullptr, *output_ = nullptr;
     /** 毫米换算、深度上下限、体素边长及 ICP 距离阈值输入控件。 */
@@ -843,9 +1060,14 @@ private:
     QComboBox* algorithm_ = nullptr; ///< 选择匹配模式，并同步切换专用参数框。
     QDoubleSpinBox *ppfDistance_ = nullptr, *ppfAngle_ = nullptr, *ppfRobustScale_ = nullptr; ///< PPF 角度及精配准距离和鲁棒尺度。
     QSpinBox *ppfModelSamples_ = nullptr, *ppfSceneSamples_ = nullptr, *ppfCandidates_ = nullptr; ///< PPF 采样量和精配准候选数量。
+    QCheckBox* filterCloudZ_ = nullptr; ///< 勾选时与深度图共用毫米制 Z 范围，仅影响场景。
     QCheckBox* ppfGpu_ = nullptr; ///< PPF 专用 CUDA 搜索选项；由 Qt 父控件释放。
+    std::shared_ptr<ModelCache> modelCache_ = std::make_shared<ModelCache>(); ///< 当前窗口的模板，任务按共享指针延长其生命周期，GUI 不直接访问内容。
+    QPushButton* create_ = nullptr; ///< 创建模型按钮，任务进行期间禁用。
     QPushButton* run_ = nullptr; ///< 匹配按钮，后台任务运行时禁用。
     QTabWidget* tabs_ = nullptr; ///< 承载点云、RGB 和深度视图的页签控件。
+    QLabel* scoreStatus_ = nullptr; ///< 页签右上角的最高匹配得分，仅由界面线程更新。
+    QLabel* poseStatus_ = nullptr; ///< 与最高分对应的可复制齐次矩阵和初筛状态，由左侧分组管理。
     PointCloudView* pointView_ = nullptr; ///< 点云结果视图，不持有算法线程。
     ImageView *rgbView_ = nullptr, *depthView_ = nullptr; ///< 两个可缩放、可平移的原图视图。
     QLabel *rgbStatus_ = nullptr, *depthStatus_ = nullptr; ///< 分别显示点击位置的 RGB 与深度信息。
@@ -951,6 +1173,9 @@ private:
     void loadSettings() {
         QSettings s(settingsPath(), QSettings::IniFormat);
         const QString base = "E:/data/S/S_3d/A_zhu";
+        filterCloudZ_->setChecked(s.value("filterCloudZ", false).toBool());
+        inputMode_->setCurrentIndex(s.value("useCloud", false).toBool() ? 1 : 0);
+        scenePly_->setText(s.value("scenePly", "E:/data/S/S_3d/zhanting/0831/20260831_192931/3D.ply").toString());
         intrinsics_->setText(s.value("intrinsics", base + "/相机内参L.txt").toString());
         model_->setText(s.value("model", base + "/20261127/DataL/Data/1/model_0_0_0.ply").toString());
         const QString capture = base + "/20261127/Grab3D/20261108_120933/";
@@ -983,6 +1208,8 @@ private:
     void saveSettings() {
         if (!settingsDirty_) return;
         QSettings s(settingsPath(), QSettings::IniFormat);
+        s.setValue("filterCloudZ", filterCloudZ_->isChecked());
+        s.setValue("useCloud", inputMode_->currentIndex() == 1); s.setValue("scenePly", scenePly_->text());
         s.setValue("intrinsics", intrinsics_->text()); s.setValue("model", model_->text());
         s.setValue("rgb", rgb_->text()); s.setValue("depth", depth_->text());
         s.setValue("output", output_->text()); s.setValue("depthRatio", depthRatio_->value());
@@ -999,9 +1226,10 @@ private:
         else if (log_) log_->appendPlainText("参数自动保存失败：" + settingsPath());
     }
 
-    /** @brief 加载原始分辨率 RGB 图，使点击位置对应原图像素。
+    /** @brief 点云模式直接返回，否则加载原始分辨率 RGB 图，使点击位置对应原图像素。
      * @param path 待显示 RGB 图像路径；读取失败时清空视图。 */
     void showImage(const QString& path) {
+        if (inputMode_->currentIndex() == 1) return;
         QImageReader reader(path);
         reader.setAutoTransform(true);
         rgbImage_ = reader.read();
@@ -1009,9 +1237,10 @@ private:
         if (rgbImage_.isNull()) rgbStatus_->setText("RGB 图像不可读取：" + path);
     }
 
-    /** @brief 按当前深度范围给 16 位深度图着色并保留原始值供点击查询。
+    /** @brief 点云模式直接返回，否则按当前深度范围给 16 位深度图着色并保留原始值供点击查询。
      * @note 只在 GUI 线程调用；无效深度设为黑色，不改变磁盘源图。 */
     void showDepth() {
+        if (inputMode_->currentIndex() == 1) return;
         depthImage_ = readImage(depth_->text(), cv::IMREAD_UNCHANGED);
         if (depthImage_.type() != CV_16UC1 || zMax_->value() <= zMin_->value()) {
             depthView_->setImage(QImage());
@@ -1041,13 +1270,19 @@ private:
             .arg(voxel * 2.5, 0, 'f', 1));
     }
 
-    /** @brief 复制当前参数并启动后台匹配，运行期间禁用重复提交。
-     * @details 启动前将两种算法各自的参数写入配置并清除上次耗时；任务读取当前算法选择和独立参数值拷贝。
+    /** @brief 复制当前参数并启动后台建模或查找，运行期间禁用重复提交。
+     * @param createOnly 为真时仅创建模型，为假时复用模板查找当前场景。
+     * @details 启动前保存配置并清除上次位姿、得分和耗时，避免建模或查找失败后仍显示旧结果。
+     * 后台任务读取当前算法选择和独立参数值拷贝。
      * @note 文件读取和点云计算均不在 GUI 线程执行。 */
-    void startMatch() {
+    void startMatch(bool createOnly) {
         if (watcher_.isRunning()) return;
+        scoreStatus_->setText("最高匹配得分：--");
+        poseStatus_->setText("暂无位姿");
         saveSettings();
         MatchOptions options;
+        options.filterCloudZ = filterCloudZ_->isChecked();
+        options.useCloud = inputMode_->currentIndex() == 1; options.scenePly = scenePly_->text();
         options.intrinsics = intrinsics_->text(); options.model = model_->text();
         options.rgb = rgb_->text(); options.depth = depth_->text(); options.output = output_->text();
         options.depthRatio = depthRatio_->value(); options.zMin = zMin_->value();
@@ -1058,18 +1293,22 @@ private:
         options.ppf = {ppfDistance_->value(), ppfAngle_->value(), ppfModelSamples_->value(),
                        ppfSceneSamples_->value(), ppfCandidates_->value(), ppfRobustScale_->value(),
                        ppfGpu_->isChecked()};
+        options.cache = modelCache_;
+        options.createOnly = createOnly;
+        create_->setEnabled(false);
         run_->setEnabled(false);
-        timingStatus_->setText("耗时统计：正在生成点云并匹配…");
-        cloudCountStatus_->setText("点数统计：正在生成点云…");
-        log_->appendPlainText("开始生成点云并匹配，计算在后台进行…");
+        timingStatus_->setText(createOnly ? "正在创建模型…" : "正在查找模型…");
+        cloudCountStatus_->setText(createOnly ? "正在准备模板点云…" : "点数统计：正在生成点云…");
+        log_->appendPlainText(createOnly ? "开始创建模型…" : "开始查找模型…");
         watcher_.setFuture(QtConcurrent::run([options] { return runMatch(options); }));
     }
 
     /** @brief 在 GUI 线程读取后台结果，在点云页展示红色场景与绿色模板。
-     * @details 显示总耗时、各阶段耗时以及粗细点云数量；失败时保留错误信息，
-     * 成功时提示几何初筛状态。
+     * @details 纯建模任务只更新模板点数与耗时。查找任务显示总耗时、各阶段耗时以及粗细点云数量；失败时保留错误信息，
+     * 成功时显示最佳位姿的模板覆盖率和模板到场景的齐次矩阵，保留未通过初筛的候选供排查。
      * @note 点云共享只读内存由结果和视图共同持有；图像页保留原图与深度。 */
     void finishMatch() {
+        create_->setEnabled(true);
         run_->setEnabled(true);
         const MatchResult result = watcher_.result();
         QStringList stages;
@@ -1086,6 +1325,25 @@ private:
             QMessageBox::warning(this, "匹配失败", result.error);
             return;
         }
+        if (result.createdOnly) {
+            cloudCountStatus_->setText(QString("模型已创建：有效点 %1，粗匹配 %2，精配准 %3")
+                .arg(result.sourceModelPoints).arg(result.coarseModelPoints).arg(result.modelPoints));
+            log_->appendPlainText(cloudCountStatus_->text());
+            return;
+        }
+        // PPF 候选已按得分降序排列，另一算法也将最佳位姿的覆盖率写入同一字段。
+        scoreStatus_->setText(QString("最高匹配得分：%1%").arg(result.inlierFraction * 100.0, 0, 'f', 2));
+        log_->appendPlainText(scoreStatus_->text());
+        // 按 pose.json 的行列顺序显示，末列前三项为毫米平移量，末行为齐次坐标。
+        QStringList rows;
+        for (int row = 0; row < 4; ++row) {
+            QStringList values;
+            for (int col = 0; col < 4; ++col)
+                values << QString::number(result.pose(row, col), 'f', 6).rightJustified(10);
+            rows << values.join(" ");
+        }
+        rows << (result.qualityAccepted ? "几何初筛通过" : "未通过几何初筛，仅供检查");
+        poseStatus_->setText(rows.join('\n'));
         cloudCountStatus_->setText(QString("点数（模板 / 场景）：输入 %1 / %2；粗体素 %11 mm 后 %3 / %4，限点后 %5 / %6；精体素 %12 mm 后 %7 / %8，限点后 %9 / %10")
             .arg(result.sourceModelPoints).arg(result.sampledScenePoints)
             .arg(result.coarseModelVoxelPoints).arg(result.coarseSceneVoxelPoints)
@@ -1099,7 +1357,7 @@ private:
             .arg(result.inliers).arg(result.inlierFraction, 0, 'f', 3)
             .arg(result.rmse, 0, 'f', 2));
         log_->appendPlainText(result.qualityAccepted
-            ? "几何指标通过初筛；仍需检查点云图和 overlay.png 是否贴合目标。"
+            ? "几何指标通过初筛；仍需检查三维点云 是否贴合目标。"
             : "低置信候选，不能直接当作正确位姿；请检查深度范围、坐标系和叠图。");
         pointView_->setClouds(result.sceneCloud, result.alignedModel);
         tabs_->setCurrentIndex(0);
@@ -1114,8 +1372,8 @@ private:
 } // namespace
 
 /** @brief 启动 Qt 测试界面，或批量验证匹配及生成三个页签的界面截图。
- * @details 截图模式会模拟点击两个图像页签的中心像素，检查信息栏是否更新；
- * 批量模式使用与界面相同的几何算法并打印各阶段耗时与点数。
+ * @details --frames 为同一进程内的多帧查找，先创建一次模板再依次读取子目录。截图模式会模拟点击两个图像页签的中心像素，检查信息栏是否更新；
+ * --scene-ply 指定单帧路径，与 --frames 同用时固定读取各子目录的 3D.ply。显式传入 Z 边界时启用点云裁剪。批量模式使用与界面相同的几何算法并打印各阶段耗时与点数。
  * @param argc 传入 Qt 的命令行参数数量。
  * @param argv 传入 Qt 的命令行参数数组；--batch 后可提供输入和数值参数。
  * @return GUI 模式为事件循环退出码；批量模式初筛通过为 0，低置信候选为 3，失败为 2；截图检查失败为 4。 */
@@ -1124,6 +1382,7 @@ int main(int argc, char** argv) {
     QCoreApplication::setOrganizationName("SurfaceMatch");
     QCoreApplication::setApplicationName("RgbdMatchTester");
     if (argc > 1 && QString::fromLocal8Bit(argv[1]) == "--batch") {
+        QString framesDirectory;
         MatchOptions options;
         const QString base = "E:/data/S/S_3d/A_zhu";
         options.intrinsics = base + "/相机内参L.txt";
@@ -1136,12 +1395,20 @@ int main(int argc, char** argv) {
             const QString value = QString::fromLocal8Bit(argv[i + 1]);
             if (key == "--intrinsics") options.intrinsics = value;
             else if (key == "--model") options.model = value;
+            else if (key == "--frames") framesDirectory = value;
+            else if (key == "--scene-ply") { options.useCloud = true; options.scenePly = value; }
             else if (key == "--rgb") options.rgb = value;
             else if (key == "--depth") options.depth = value;
             else if (key == "--output") options.output = value;
             else if (key == "--ratio-z") options.depthRatio = value.toDouble();
-            else if (key == "--z-min") options.zMin = value.toDouble();
-            else if (key == "--z-max") options.zMax = value.toDouble();
+            else if (key == "--z-min" || key == "--z-max") {
+                bool ok = false;
+                const double bound = value.toDouble(&ok);
+                if (!ok || !std::isfinite(bound)) { std::cerr << "Z 范围必须为有限数值\n"; return 2; }
+                if (key == "--z-min") options.zMin = bound;
+                else options.zMax = bound;
+                options.filterCloudZ = true;
+            }
             else if (key == "--voxel") options.voxel = value.toDouble();
             else if (key == "--max-distance") options.maxDistance = value.toDouble();
             else if (key == "--pixel-step") options.pixelStep = value.toInt();
@@ -1157,6 +1424,33 @@ int main(int argc, char** argv) {
             else { std::cerr << "未知批量参数: " << key.toUtf8().constData() << '\n'; return 2; }
         }
         if ((argc - 2) % 2 != 0) { std::cerr << "批量参数必须成对提供\n"; return 2; }
+        if (!framesDirectory.isEmpty()) {
+            // 每批只创建一次模型，每帧仍独立进行全局配准，输出子目录与采集目录同名。
+            const QDir frames(framesDirectory);
+            const auto folders = frames.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+            if (folders.isEmpty()) { std::cerr << "未找到采集目录\n"; return 2; }
+            options.cache = std::make_shared<ModelCache>();
+            options.createOnly = true;
+            const auto created = runMatch(options);
+            if (!created.error.isEmpty()) { std::cerr << created.error.toUtf8().constData() << '\n'; return 2; }
+            std::cout << "create_ms=" << created.totalMs << '\n';
+            options.createOnly = false;
+            const QDir outputs(options.output);
+            int status = 0;
+            for (const auto& frame : folders) {
+                if (options.useCloud) options.scenePly = QDir(frame.absoluteFilePath()).filePath("3D.ply");
+                options.rgb = QDir(frame.absoluteFilePath()).filePath("2D.bmp");
+                options.depth = QDir(frame.absoluteFilePath()).filePath("Depth.tiff");
+                options.output = outputs.filePath(frame.fileName());
+                const auto found = runMatch(options);
+                std::cout << frame.fileName().toUtf8().constData() << " reused=" << found.modelReused
+                          << " processing_ms=" << found.processingMs << " total_ms=" << found.totalMs
+                          << " accepted=" << found.qualityAccepted << " " << found.error.toUtf8().constData() << '\n';
+                if (!found.error.isEmpty()) status = 2;
+                else if (!found.qualityAccepted && !status) status = 3;
+            }
+            return status;
+        }
         const MatchResult result = runMatch(options);
         if (!result.error.isEmpty()) {
             std::cerr << "匹配失败: " << result.error.toUtf8().constData() << '\n';
@@ -1196,7 +1490,10 @@ int main(int argc, char** argv) {
         auto* fpfh = window.findChild<QDoubleSpinBox*>("fpfhDistance");
         auto* ppf = window.findChild<QDoubleSpinBox*>("ppfDistance");
         auto* gpu = window.findChild<QCheckBox*>("ppfGpu");
-        if (!selector || !stack || !fpfh || !ppf || !gpu) return 4;
+        auto* create = window.findChild<QPushButton*>("createModel");
+        auto* find = window.findChild<QPushButton*>("findModel");
+        if (!selector || !stack || !fpfh || !ppf || !gpu || !create || !find ||
+            !create->isVisible() || !find->isVisible() || !create->isEnabled() || !find->isEnabled()) return 4;
         const int originalIndex = selector->currentIndex();
         const bool originalGpu = gpu->isChecked();
         const double originalFpfh = fpfh->value(), originalPpf = ppf->value();
@@ -1253,7 +1550,3 @@ int main(int argc, char** argv) {
     }
     return app.exec();
 }
-
-
-
-

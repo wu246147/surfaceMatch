@@ -1,3 +1,5 @@
+#include <pcl/common/centroid.h>
+#include <pcl/filters/voxel_grid.h>
 #include "ppf_match.h"
 #include "gpu_nearest.h"
 #include <pcl/features/normal_3d_omp.h>
@@ -15,6 +17,27 @@
 namespace {
 using Cloud = pcl::PointCloud<pcl::PointXYZ>;
 using Normals = pcl::PointCloud<pcl::Normal>;
+using Gicp = pcl::GeneralizedIterativeClosestPoint<pcl::PointXYZ, pcl::PointXYZ>;
+
+/** @brief 使用 PCL 自带的协方差算法，在创建阶段预计算模板局部曲面矩阵。
+ * @details 仅为访问 PCL 保护成员而派生，使用与在线 GICP 相同的默认邻域及正则化参数。
+ * 临时搜索树只参与创建，输出矩阵跟随模板对象存活，后续场景只读。 */
+class TemplateGicp : public Gicp {
+public:
+    /** @brief 按模板当前点序计算源点的几何协方差。
+     * @param cloud 粗模板点云，单位毫米，点数至少为 GICP 邻域大小。
+     * @return 与源点逐一对应的协方差数组，供 setSourceCovariances 复用。
+     * @throws std::runtime_error 模板点数不足时抛出。 */
+    MatricesVectorPtr prepareSource(const Cloud::ConstPtr& cloud) {
+        if (cloud->size() < static_cast<size_t>(k_correspondences_))
+            throw std::runtime_error("模板点数不足，无法构建 GICP 协方差");
+        pcl::search::KdTree<pcl::PointXYZ>::Ptr tree(new pcl::search::KdTree<pcl::PointXYZ>);
+        tree->setInputCloud(cloud);
+        MatricesVectorPtr matrices(new MatricesVector);
+        computeCovariances<pcl::PointXYZ>(cloud, tree, *matrices);
+        return matrices;
+    }
+};
 constexpr float Pi = 3.14159265358979323846f;
 
 /** @brief 保存参与 PPF 投票的参考点、单位法向和局部旋转坐标系。
@@ -130,23 +153,32 @@ double support(const Cloud::ConstPtr& model, pcl::KdTreeFLANN<pcl::PointXYZ>& tr
     return count ? sum / count : 0;
 }
 
+/** @brief 每种分辨率的场景每帧只计算一次法向，供同帧所有精配准候选共享。
+ * @param scene 当前场景点云，单位毫米，调用期间保持只读。
+ * @param voxel 点云体素边长，毫米，须为正。
+ * @return 与场景点序一致的法向数组，退化邻域中的无效值由鲁棒优化阶段跳过。 */
+Normals sceneNormals(const Cloud::ConstPtr& scene, double voxel) {
+    pcl::NormalEstimationOMP<pcl::PointXYZ, pcl::Normal> estimator;
+    estimator.setInputCloud(scene);
+    estimator.setRadiusSearch(std::max(3 * voxel, 8.0));
+    Normals normals;
+    estimator.compute(normals);
+    return normals;
+}
+
 /** @brief 采用多尺度 Huber 加权点到面迭代，求解六自由度小增量。
  * @param model 模板点云。
  * @param scene 场景点云。
  * @param tree 场景最近邻索引。
+ * @param normals 当前分辨率下的只读场景法向，与场景点序一一对应。
  * @param initial GICP 给出的初始位姿。
  * @param voxel 输入体素边长，毫米。
  * @param options 对应距离与最终 Huber 尺度配置。
  * @param gpu 可为空的 CUDA 最近邻索引，与输入点云一一对应。
  * @return 鲁棒迭代后的刚体位姿；退化或对应不足时保留最后有效位姿。 */
 Eigen::Matrix4f robustRefine(const Cloud::ConstPtr& model, const Cloud::ConstPtr& scene,
-    pcl::KdTreeFLANN<pcl::PointXYZ>& tree, const Eigen::Matrix4f& initial,
+    pcl::KdTreeFLANN<pcl::PointXYZ>& tree, const Normals& normals, const Eigen::Matrix4f& initial,
     double voxel, const PpfOptions& options, GpuNearest* gpu) {
-    pcl::NormalEstimationOMP<pcl::PointXYZ, pcl::Normal> estimator;
-    estimator.setInputCloud(scene);
-    estimator.setRadiusSearch(std::max(3 * voxel, 8.0));
-    Normals normals;
-    estimator.compute(normals);
     Eigen::Matrix4f pose = initial;
     std::vector<int> index(1);
     std::vector<float> squared(1);
@@ -198,35 +230,82 @@ Eigen::Matrix4f robustRefine(const Cloud::ConstPtr& model, const Cloud::ConstPtr
 }
 }
 
-/** @brief 执行 PPF 多候选全局搜索，并通过 GICP 和多尺度鲁棒点到面 ICP 精配准。
- * @param model 粗模板点云，毫米单位。
- * @param scene 粗场景点云，毫米单位。
- * @param fineModel 细体素模板点云，毫米单位。
- * @param fineScene 细体素场景点云，毫米单位。
- * @param voxel 粗配准体素边长，毫米。
- * @param options PPF 与精配准独立参数。
- * @return 模板到场景的刚体变换。
- * @throws std::runtime_error 参数错误、有效法向点不足或全局投票没有候选时抛出。 */
-Eigen::Matrix4f matchPpfGicpRicp(const Cloud::ConstPtr& model, const Cloud::ConstPtr& scene,
-                                const Cloud::ConstPtr& fineModel, const Cloud::ConstPtr& fineScene,
-                                double voxel, const PpfOptions& options) {
-    if (options.distance <= 0 || options.angle <= 0 || options.robustScale <= 0 ||
-        options.modelSamples < 10 || options.sceneSamples < 10 || options.candidates < 1)
-        throw std::runtime_error("PPF 参数无效");
-    const auto m = oriented(model, voxel, options.modelSamples);
-    const auto s = oriented(scene, voxel, options.sceneSamples);
-    if (m.size() < 10 || s.size() < 10) throw std::runtime_error("PPF 有效法向点不足");
-    const int bins = std::max(4, static_cast<int>(std::round(360 / options.angle)));
-    const float angle = 2 * Pi / bins;
-    const float distance = static_cast<float>(2 * voxel);
-    std::map<std::array<int, 4>, std::vector<PairEntry>> pairs;
+/** @brief 单个模板的几何特征与有向点对投票表。
+ * @details 所有索引均引用同一份有序抽样点，构建完成后只读，生命周期由共享指针管理。 */
+struct PpfModel {
+    Cloud::ConstPtr model; ///< 生成索引的粗模板，持有点云所有权。
+    Cloud::ConstPtr fineModel; ///< 同源精配准模板，由模型句柄持有，查找时只读。
+    Gicp::MatricesVectorPtr covariances; ///< 预计算的 GICP 源协方差，与粗模板点序对应，查找时只读。
+    double voxel; ///< 建模体素边长，毫米。
+    int bins; ///< 一周的投票分箱数量。
+    float angle; ///< 实际分箱角度，弧度。
+    float distance; ///< 点对距离量化步长，毫米。
+    std::vector<OrientedPoint> points; ///< 有效模板法向及局部旋转坐标系。
+    std::map<std::array<int,4>, std::vector<PairEntry>> pairs; ///< 每种离散特征对应的模板点对。
+};
+
+/** @brief 预计算模板有向点对，供同一模型的后续多帧查找复用。
+ * @param model 粗模板点云，毫米单位，至少包含20个有效点供 GICP 计算协方差。
+ * @param fineModel 同一模板的精配准点云，单位毫米，至少包含100个有限点，建模后须保持只读。
+ * @param voxel 粗体素边长，毫米，必须为正。
+ * @param options 模板抽样数量和角度步长配置。
+ * @return 创建成功后返回只读的完整特征表。
+ * @throws std::runtime_error 输入参数或模板几何不足时抛出。 */
+std::shared_ptr<const PpfModel> createPpfModel(const Cloud::ConstPtr& model, const Cloud::ConstPtr& fineModel,
+                                              double voxel,
+                                              const PpfOptions& options) {
+    if (!model || model->size() < 20 || !fineModel || fineModel->size() < 100 || !(voxel > 0) || !std::isfinite(voxel) ||
+        !(options.angle >= 0.1 && options.angle <= 360) || options.modelSamples < 10)
+        throw std::runtime_error("PPF 模板参数无效或模板点数不足");
+    auto prepared = std::make_shared<PpfModel>();
+    prepared->model = model;
+    prepared->fineModel = fineModel;
+    prepared->covariances = TemplateGicp{}.prepareSource(model);
+    prepared->voxel = voxel;
+    prepared->points = oriented(model, voxel, options.modelSamples);
+    const auto& m = prepared->points;
+    if (m.size() < 10) throw std::runtime_error("PPF 模板有效法向点不足");
+    prepared->bins = std::max(4, static_cast<int>(std::round(360 / options.angle)));
+    prepared->angle = 2 * Pi / prepared->bins;
+    prepared->distance = static_cast<float>(2 * voxel);
     std::array<int,4> key;
     float azimuth;
-    // 模板特征只计算一次，所有场景参考点共享同一哈希索引。
+    // 保持模板点对插入顺序，确保相同投票结果具有一致的候选顺序。
     for (size_t i = 0; i < m.size(); ++i)
         for (const auto& other : m)
-            if (pairFeature(m[i], other, angle, distance, key, azimuth))
-                pairs[key].push_back({i, azimuth});
+            if (pairFeature(m[i], other, prepared->angle, prepared->distance, key, azimuth))
+                prepared->pairs[key].push_back({i, azimuth});
+    if (prepared->pairs.empty()) throw std::runtime_error("模板没有有效点对，请调整体素尺寸");
+    return prepared;
+}
+
+/** @brief 复用调用方的粗细场景采样，避免界面重复构建点云，评分规则与单点云入口一致。
+ * @param prepared 有效只读模板索引。
+ * @param scene 有限粗场景点，至少二十点，毫米，调用期间只读。
+ * @param fineScene 同坐标系精场景，至少一百个有限点，毫米，调用期间只读。
+ * @param options 场景投票、精配准及命中距离参数。
+ * @param minScore 最小覆盖率，取零到一。
+ * @return 去重后按得分降序的结果，无命中时为空。
+ * @throws std::runtime_error 参数无效或有效法向不足。 */
+std::vector<surface_match::Match> surface_match::find(const PpfModel& prepared,
+    const Cloud::ConstPtr& scene, const Cloud::ConstPtr& fineScene, const PpfOptions& options, double minScore) {
+    if (!scene || scene->size() < 20 || !fineScene || fineScene->size() < 100 ||
+        !(minScore >= 0 && minScore <= 1) || !std::isfinite(options.distance) || !std::isfinite(options.robustScale))
+        throw std::runtime_error("场景点数或评分参数无效");
+    if (options.distance <= 0 || options.robustScale <= 0 || options.sceneSamples < 10 || options.candidates < 1)
+        throw std::runtime_error("PPF 参数无效");
+    const auto& model = prepared.model;
+    const auto& fineModel = prepared.fineModel;
+    const auto& m = prepared.points;
+    const auto& pairs = prepared.pairs;
+    const double voxel = prepared.voxel;
+    const int bins = prepared.bins;
+    const float angle = prepared.angle;
+    const float distance = prepared.distance;
+    const auto s = oriented(scene, voxel, options.sceneSamples);
+    if (s.size() < 10) throw std::runtime_error("PPF 场景有效法向点不足");
+    std::array<int,4> key;
+    float azimuth;
     std::vector<Candidate> proposals;
     pcl::KdTreeFLANN<pcl::PointXYZ> tree;
     tree.setInputCloud(scene);
@@ -259,7 +338,7 @@ Eigen::Matrix4f matchPpfGicpRicp(const Cloud::ConstPtr& model, const Cloud::Cons
             proposals.push_back({pose, support(model, tree, pose, options.distance, gpu.get())});
         }
     }
-    if (proposals.empty()) throw std::runtime_error("PPF 全局匹配没有有效候选");
+    if (proposals.empty()) return {};
     std::sort(proposals.begin(), proposals.end(), [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
     std::vector<Candidate> selected;
     for (const auto& item : proposals) {
@@ -273,26 +352,135 @@ Eigen::Matrix4f matchPpfGicpRicp(const Cloud::ConstPtr& model, const Cloud::Cons
     }
     pcl::GeneralizedIterativeClosestPoint<pcl::PointXYZ, pcl::PointXYZ> gicp;
     gicp.setInputSource(model);
+    // PCL 设置源点云时会清空协方差，因此必须在其后传入预计算结果。
+    gicp.setSourceCovariances(prepared.covariances);
     gicp.setInputTarget(scene);
     gicp.setMaxCorrespondenceDistance(options.distance);
     gicp.setMaximumIterations(35);
     gicp.setMaximumOptimizerIterations(12);
-    Candidate best = {selected.front().pose, -1.0};
+    const auto coarseNormals = sceneNormals(scene, voxel);
+    std::vector<Eigen::Matrix4f> poses;
     for (const auto& candidate : selected) {
         Cloud aligned;
         gicp.align(aligned, candidate.pose);
         Eigen::Matrix4f pose = gicp.hasConverged() ? gicp.getFinalTransformation() : candidate.pose;
         if (!pose.allFinite()) continue;
-        pose = robustRefine(model, scene, tree, pose, voxel, options, gpu.get());
-        const double score = support(model, tree, pose, options.distance, gpu.get());
-        if (score > best.score) best = {pose, score};
+        pose = robustRefine(model, scene, tree, coarseNormals, pose, voxel, options, gpu.get());
+
+        if (pose.allFinite()) poses.push_back(pose);
     }
     // 在高分辨率点云上重新计算法向并收敛最终位姿，粗配准采样不限制最终精度。
     pcl::KdTreeFLANN<pcl::PointXYZ> fineTree;
     fineTree.setInputCloud(fineScene);
     auto fineGpu = options.useGpu ? makeGpuSearch(fineModel, fineScene) : nullptr;
-    return robustRefine(fineModel, fineScene, fineTree, best.pose,
-                        std::min(voxel, 2.0), options, fineGpu.get());
+    const auto fineNormals = sceneNormals(fineScene, std::min(voxel, 2.0));
+    std::vector<Match> ranked;
+    std::vector<int> index(1);
+    std::vector<float> squared(1);
+    for (const auto& initial : poses) {
+        const auto pose = robustRefine(fineModel, fineScene, fineTree, fineNormals, initial,
+                                       std::min(voxel, 2.0), options, fineGpu.get());
+        if (!pose.allFinite()) continue;
+        int hits = 0;
+        double sum = 0;
+        for (const auto& point : *fineModel) {
+            const Eigen::Vector4f p = pose * point.getVector4fMap();
+            if (fineTree.nearestKSearch(pcl::PointXYZ(p.x(), p.y(), p.z()), 1, index, squared) == 1 &&
+                squared[0] <= options.distance * options.distance) {
+                ++hits;
+                sum += squared[0];
+            }
+        }
+        const double score = double(hits) / fineModel->size();
+        if (hits && score >= minScore) ranked.push_back({pose, score, hits, std::sqrt(sum / hits)});
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const Match& a, const Match& b) {
+        return a.score == b.score ? a.rmse < b.rmse : a.score > b.score;
+    });
+    // 以变换后的模板质心判断重复，避免模板原点远离工件时旋转放大平移差。
+    Eigen::Vector4f center;
+    pcl::compute3DCentroid(*fineModel, center);
+    std::vector<Match> results;
+    for (const auto& item : ranked) {
+        bool duplicate = false;
+        for (const auto& prior : results) {
+            if ((prior.pose * center - item.pose * center).norm() < 2 * voxel) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) results.push_back(item);
+    }
+    return results;
+}
+/** @brief 使用预建模板进行全局投票、GICP 和鲁棒点到面精配准。
+ * @param prepared 创建阶段生成的模板特征，调用期间保持有效。
+ * @param scene 粗场景点云，单位毫米，已过滤非有限点。
+ * @param fineScene 细体素场景点云，单位毫米。
+ * @param options 场景抽样与精配准参数，模板索引参数由创建阶段确定。
+ * @return 模板到场景的刚体变换。
+ * @throws std::runtime_error 参数无效、法向不足或全局投票未生成候选时抛出。
+ * @note 每帧独立持有场景数据和优化器，不共享场景状态。 */
+Eigen::Matrix4f findPpfModel(const PpfModel& prepared,
+    const pcl::PointCloud<pcl::PointXYZ>::ConstPtr& scene,
+    const pcl::PointCloud<pcl::PointXYZ>::ConstPtr& fineScene, const PpfOptions& options) {
+    const auto matches = surface_match::find(prepared, scene, fineScene, options, 0);
+    if (matches.empty()) throw std::runtime_error("PPF 未找到有效目标");
+    return matches.front().pose;
 }
 
+namespace {
+/** @brief 用体素网格降低点云密度，再用固定种子的随机采样限制特征计算量。
+ * @param input 待处理的点云，调用期间必须保持有效。
+ * @param voxel 体素边长，单位毫米，必须大于零。
+ * @param maximum 最大保留点数，必须大于零。
+ * @param voxelizedCount 可为空；非空时写入体素降采样后、随机限点前的点数。
+ * @return 新分配的降采样点云，调用方通过 shared_ptr 持有。 */
+Cloud::Ptr downsample(const Cloud::ConstPtr& input, double voxel, unsigned int maximum,
+                      std::size_t* voxelizedCount = nullptr) {
+    if (!input || input->empty() || !std::isfinite(voxel) || voxel <= 0) throw std::runtime_error("点云或体素参数无效");
+    for (const auto& p : *input)
+        if (!p.getVector3fMap().allFinite()) throw std::runtime_error("点云含非有限坐标");
+    pcl::VoxelGrid<pcl::PointXYZ> filter;
+    filter.setInputCloud(input);
+    filter.setLeafSize(static_cast<float>(voxel), static_cast<float>(voxel), static_cast<float>(voxel));
+    Cloud::Ptr reduced(new Cloud);
+    filter.filter(*reduced);
+    if (voxelizedCount) *voxelizedCount = reduced->size();
+    if (reduced->size() <= maximum) return reduced;
+    pcl::RandomSample<pcl::PointXYZ> sampler;
+    sampler.setInputCloud(reduced);
+    sampler.setSample(maximum);
+    sampler.setSeed(2026);
+    Cloud::Ptr limited(new Cloud);
+    sampler.filter(*limited);
+    return limited;
+}
 
+}
+/** @brief 对单份模板点云进行粗细体素采样并缓存点对索引、法向和协方差。
+ * @param cloud 毫米制模板，非空且坐标有限，调用期间只读，返回后可释放。
+ * @param voxel 正的粗体素边长，单位毫米，精体素上限为两毫米。
+ * @param options 使用模板采样数和角度步长，其他字段在查找时指定。
+ * @return 可跨帧复用的只读模型，最后一个共享引用释放时销毁。
+ * @throws std::runtime_error 参数无效、采样点数或几何特征不足。 */
+std::shared_ptr<const PpfModel> surface_match::create(const Cloud::ConstPtr& cloud, double voxel,
+                                       const PpfOptions& options) {
+    const auto coarse = downsample(cloud, voxel, 7000);
+    const auto fine = downsample(cloud, std::min(voxel, 2.0), 30000);
+    return createPpfModel(coarse, fine, voxel, options);
+}
+
+/** @brief 使用建模时的体素尺度处理单份场景点云，投票、精配准后按覆盖率排序并去重。
+ * @param prepared 由 create 生成的只读模型，调用期间须有效。
+ * @param cloud 毫米制场景，非空且坐标有限，调用期间只读，不保留引用。
+ * @param options 查找参数，candidates 限制精配准数量，distance 为命中距离上限（毫米）。
+ * @param minScore 最小覆盖率，闭区间零到一，默认 0.6。
+ * @return 按得分降序排列的独立结果，无合格目标时为空。每次调用独立管理场景资源。
+ * @throws std::runtime_error 参数无效、采样或法向不足、请求的 GPU 不可用。 */
+std::vector<surface_match::Match> surface_match::find(const PpfModel& prepared, const Cloud::ConstPtr& cloud,
+                        const PpfOptions& options, double minScore) {
+    const auto coarse = downsample(cloud, prepared.voxel, 12000);
+    const auto fine = downsample(cloud, std::min(prepared.voxel, 2.0), 60000);
+    return find(prepared, coarse, fine, options, minScore);
+}
