@@ -62,3 +62,15 @@ else()
   target_compile_options(rgbd_match_gui PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+
+# C# 使用独立的原生库，默认走 CPU，不依赖界面或 CUDA 运行时。
+if(WIN32)
+  add_library(SurfaceMatchNative SHARED src/ppf_match.cpp src/gpu_nearest_stub.cpp src/surface_api.cpp)
+  target_include_directories(SurfaceMatchNative PRIVATE ${PCL_INCLUDE_DIRS})
+  target_link_directories(SurfaceMatchNative PRIVATE ${PCL_LIBRARY_DIRS})
+  target_compile_definitions(SurfaceMatchNative PRIVATE ${PCL_DEFINITIONS})
+  target_link_libraries(SurfaceMatchNative PRIVATE ${PCL_LIBRARIES})
+  if(MSVC)
+    target_compile_options(SurfaceMatchNative PRIVATE /EHsc /utf-8 /bigobj)
+  endif()
+endif()
