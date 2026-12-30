@@ -21,7 +21,7 @@ namespace WpfDemo
         private bool busy, closing; // 任务执行时延迟关闭，避免释放正在使用的模型。
         private long createMs; // 上一次成功建模耗时，不含文件读取。
 
-        /// <summary>在界面线程初始化内置示例并将视图拾取结果同步到底栏。窗口和视图一同释放，建模由用户触发。</summary>
+        /// <summary>在界面线程初始化默认值，恢复软件目录中的参数并启动自动保存，记录启动日志，将视图拾取结果同步到底栏。窗口和视图一同释放，建模由用户触发。</summary>
         public MainWindow()
         {
             InitializeComponent();
@@ -32,6 +32,7 @@ namespace WpfDemo
             CameraPath.TextChanged += ClearScene;
             DepthPath.TextChanged += ClearScene;
             RgbPath.TextChanged += ClearScene;
+            InitializeStorage();
         }
 
         /// <summary>选择合成模板及配套场景，恢复适合该曲面的体素、距离和最低得分。</summary>
@@ -182,13 +183,16 @@ namespace WpfDemo
             throw new ArgumentException($"{name}须为 {min} 到 {max} 之间的整数");
         }
 
-        /// <summary>串行调度读盘与 C# SDK 调用。建模绑定当前算法，仅 PPF 读取模板点数上限，查找读取场景采样及产品数量上限。场景先按范围裁剪并显示，少于一百点时跳过配准。界面线程提交结果，失败时恢复输入，关闭请求延迟至后台退出。</summary>
+        /// <summary>串行调度读盘与 C# SDK 调用。建模绑定当前算法，仅 PPF 读取模板点数上限，查找读取场景采样及产品数量上限。场景先按范围裁剪并显示，少于一百点时跳过配准。执行前保存参数，界面线程提交结果并记录耗时和异常，失败时恢复输入，关闭请求延迟至后台退出。</summary>
         /// <param name="sender">创建或查找按钮，用于选择 SDK 入口。</param>
         /// <param name="e">点击事件，传给结果清理流程。</param>
         private async void Run(object sender, RoutedEventArgs e)
         {
             if (busy) return;
             bool create = sender == CreateButton;
+            FlushSettings();
+            string action = create ? "创建模型" : "查找模型";
+            WriteLog(action + " 开始 " + SettingsJson());
             try
             {
                 var input = Snapshot(create);
@@ -218,6 +222,7 @@ namespace WpfDemo
                     ClearScene(sender,e);
                     Timing.Text = $"读取 {readMs} ms    建模 {createMs} ms";
                     FindButton.IsEnabled = true;
+                    WriteLog("建模成功 " + Counts.Text + " " + Timing.Text);
                 }
                 else
                 {
@@ -234,10 +239,13 @@ namespace WpfDemo
                         Results.Items.Add($"目标 {i+1}     {matches[i].Score:P2}     RMSE  {matches[i].Rmse:F3} mm");
                     if (matches.Length > 0) Results.SelectedIndex = 0;
                     Status.Text = matches.Length == 0 ? "未找到符合得分要求的目标" : $"查找完成，共 {matches.Length} 个目标";
+                    WriteLog(Status.Text + " " + Counts.Text + " " + Timing.Text);
+                    foreach (var item in Results.Items) WriteLog(item.ToString());
                 }
             }
             catch (Exception ex)
             {
+                WriteLog(action + "失败 " + ex);
                 Status.Text = "操作失败  " + ex.GetBaseException().Message;
             }
             finally
@@ -274,13 +282,13 @@ namespace WpfDemo
             Tabs.SelectedIndex = 0; Viewer.Reset();
         }
 
-        /// <summary>将当前投影或图像以 PNG 写入用户选择的位置，编码后关闭文件，失败时在状态栏提示。</summary>
+        /// <summary>将当前投影或图像以 PNG 写入用户选择的位置，编码后关闭文件并记录结果，失败时在状态栏提示。</summary>
         /// <param name="sender">保存按钮。</param>
         /// <param name="e">点击事件，不修改传播状态。</param>
         private void Save(object sender, RoutedEventArgs e)
         {
             var source = (Tabs.SelectedIndex == 0 ? Viewer.Source : Tabs.SelectedIndex == 1 ? Rgb.Source : Depth.Source) as BitmapSource;
-            if (source == null || (template == null && Tabs.SelectedIndex == 0)) { Status.Text = "当前没有可保存的图像"; return; }
+            if (source == null || (template == null && Tabs.SelectedIndex == 0)) { Status.Text = "当前没有可保存的图像"; WriteLog(Status.Text); return; }
             var dialog = new SaveFileDialog { Filter = "PNG 图像|*.png", FileName = "view.png" };
             if (dialog.ShowDialog(this) != true) return;
             try
@@ -288,12 +296,12 @@ namespace WpfDemo
                 var encoder = new PngBitmapEncoder();
                 encoder.Frames.Add(BitmapFrame.Create(source));
                 using (var file = File.Create(dialog.FileName)) encoder.Save(file);
-                Status.Text = "已保存  " + dialog.FileName;
+                Status.Text = "已保存  " + dialog.FileName; WriteLog(Status.Text);
             }
-            catch (Exception ex) { Status.Text = "保存失败  " + ex.Message; }
+            catch (Exception ex) { Status.Text = "保存失败  " + ex.Message; WriteLog("保存失败 " + ex); }
         }
 
-        /// <summary>计算中先取消本次关闭，任务结束后再关闭并释放模板，避免原生调用与释放竞争。</summary>
+        /// <summary>计算中先取消本次关闭，任务结束后再保存待写参数、记录退出并释放模板，避免原生调用与释放竞争。</summary>
         /// <param name="e">窗口关闭事件，计算期间将 Cancel 设为真。</param>
         protected override void OnClosing(CancelEventArgs e)
         {
@@ -303,7 +311,12 @@ namespace WpfDemo
                 closing = e.Cancel = true;
                 Status.Text = "正在等待计算结束后关闭…";
             }
-            else if (!e.Cancel) model?.Dispose();
+            else if (!e.Cancel)
+            {
+                FlushSettings();
+                WriteLog("程序退出");
+                model?.Dispose();
+            }
         }
     }
 }

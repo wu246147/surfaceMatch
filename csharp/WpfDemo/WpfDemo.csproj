@@ -14,7 +14,7 @@
     <SdkPath Condition="'$(SdkPath)'==''">..\..\out\SurfaceMatch-x64</SdkPath>
   </PropertyGroup>
   <ItemGroup>
-    <Reference Include="System"/><Reference Include="System.Core"/><Reference Include="System.Xaml"/>
+    <Reference Include="System"/><Reference Include="System.Web.Extensions"/><Reference Include="System.Core"/><Reference Include="System.Xaml"/>
     <Reference Include="WindowsBase"/><Reference Include="PresentationCore"/><Reference Include="PresentationFramework"/>
     <Reference Include="SurfaceMatching"><HintPath>$(SdkPath)\SurfaceMatching.dll</HintPath><Private>True</Private></Reference>
     <Content Include="$(SdkPath)\opencv_*.dll;$(SdkPath)\pcl_*.dll;$(SdkPath)\SurfaceMatchNative.dll">
@@ -23,7 +23,7 @@
     <ApplicationDefinition Include="App.xaml"/>
     <Page Include="MainWindow.xaml"/>
     <Compile Include="MainWindow.xaml.cs"><DependentUpon>MainWindow.xaml</DependentUpon></Compile>
-    <Compile Include="CloudIO.cs"/><Compile Include="CloudView.cs"/>
+    <Compile Include="Persistence.cs"/><Compile Include="CloudIO.cs"/><Compile Include="CloudView.cs"/>
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets"/>
 </Project>

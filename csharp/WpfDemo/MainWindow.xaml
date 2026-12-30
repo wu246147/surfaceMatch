@@ -14,6 +14,7 @@
    <TextBlock Text="点云匹配测试" Foreground="White" FontSize="20" FontWeight="Bold"/>
   </DockPanel></Border>
   <Border DockPanel.Dock="Bottom" Background="#FFFFFF" Padding="18,10"><DockPanel>
+   <TextBlock DockPanel.Dock="Top" Name="StorageWarning" Foreground="#AD3900" TextWrapping="Wrap" Visibility="Collapsed"/>
    <TextBlock DockPanel.Dock="Right" Name="Timing" Foreground="#476177"/>
    <TextBlock Name="Status" Text="就绪    选择模板或使用内置示例，然后创建模型。" TextWrapping="Wrap"/>
   </DockPanel></Border>
