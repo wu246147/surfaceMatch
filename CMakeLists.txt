@@ -74,3 +74,9 @@ if(WIN32)
     target_compile_options(SurfaceMatchNative PRIVATE /EHsc /utf-8 /bigobj)
   endif()
 endif()
+
+# 显式构建此目标可对照原标量公式检查投票结果，无需点云数据。
+add_executable(ppf_votes_test EXCLUDE_FROM_ALL tests/ppf_votes_test.cpp)
+if(MSVC)
+  target_compile_options(ppf_votes_test PRIVATE /utf-8)
+endif()

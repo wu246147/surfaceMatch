@@ -10,7 +10,7 @@
  </Window.Resources>
  <DockPanel>
   <Border DockPanel.Dock="Top" Background="#14283F" Padding="22,15"><DockPanel>
-   <TextBlock DockPanel.Dock="Right" Text="PPF  +  GICP  +  RICP     /     CPU     ·     x64" Foreground="#9FD4E9" />
+   <TextBlock DockPanel.Dock="Right" Text="CPU     ·     x64" Foreground="#9FD4E9" />
    <TextBlock Text="点云匹配测试" Foreground="White" FontSize="20" FontWeight="Bold"/>
   </DockPanel></Border>
   <Border DockPanel.Dock="Bottom" Background="#FFFFFF" Padding="18,10"><DockPanel>
@@ -51,9 +51,9 @@
      <UniformGrid Columns="4"><Label Content="体素 (mm)"/><TextBox Name="Voxel" Text="6" TextChanged="InvalidateModel"/><Label Content="距离 (mm)" ToolTip="精配准最大对应距离"/><TextBox Name="Distance" Text="35"/><Label Content="最低得分"/><TextBox Name="Threshold" Text="0.6"/><TextBlock Text="0 – 1" Margin="6,0" Foreground="#667D91"/></UniformGrid>
      <UniformGrid Columns="4">
       <TextBlock Margin="4,0,0,0" Text="模板采样上限"/>
-      <TextBox Name="ModelSamples" Text="450" TextChanged="InvalidateModel" ToolTip="PPF 模板点数上限（50–3000），修改后需重新创建模型"/>
+      <TextBox Name="ModelSamples" Text="450" TextChanged="InvalidateModel" ToolTip="模板采样上限（50–3000），修改后需重新创建模型"/>
       <TextBlock Margin="4,0,0,0" Text="场景采样上限"/>
-      <TextBox Name="SceneSamples" Text="2000" ToolTip="PPF 场景投票点数上限（100–10000），下次查找生效"/>
+      <TextBox Name="SceneSamples" Text="2000" ToolTip="场景采样上限（100–10000），下次查找生效"/>
      </UniformGrid>
      <UniformGrid Columns="2" Margin="0,12,0,0"><Button Name="CreateButton" Height="40" Content="创建模型  Create" Click="Run"/><Button Name="FindButton" Background="#086BBD" Foreground="White" Content="查找模型  Find" Click="Run" IsEnabled="False"/></UniformGrid>
     </StackPanel>

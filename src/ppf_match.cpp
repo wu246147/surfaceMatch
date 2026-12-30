@@ -13,8 +13,14 @@
 #include <cmath>
 #include <map>
 #include <stdexcept>
+#include <atomic>
+#include <future>
+#include <thread>
+#include "ppf_votes.h"
 
 namespace {
+using surface_match::detail::PairEntry;
+using surface_match::detail::accumulateVotes;
 using Cloud = pcl::PointCloud<pcl::PointXYZ>;
 using Normals = pcl::PointCloud<pcl::Normal>;
 using Gicp = pcl::GeneralizedIterativeClosestPoint<pcl::PointXYZ, pcl::PointXYZ>;
@@ -94,13 +100,6 @@ bool pairFeature(const OrientedPoint& a, const OrientedPoint& b, float angle, fl
     azimuth = std::atan2(local.z(), local.y());
     return true;
 }
-
-/** @brief 保存模板参考点索引及点对方位角，用于全局投票。
- * @details index 指向本次匹配构建的模板参考点集合。 */
-struct PairEntry {
-    size_t index; ///< 模板参考点索引。
-    float azimuth; ///< 模板点对方位角，弧度。
-};
 
 /** @brief 保存候选刚体位姿及几何支持评分。
  * @details 分数由截断最近邻距离得到，越大越好。 */
@@ -279,7 +278,60 @@ std::shared_ptr<const PpfModel> createPpfModel(const Cloud::ConstPtr& model, con
     return prepared;
 }
 
+namespace {
+/** @brief 按场景参考点并行计算 PPF 票峰，按原始参考点顺序保存最高两项。
+ * @details 各工作线程重复使用私有计票表，原子计数器分配独立结果行，线程结束后才允许评分。
+ * @param prepared 调用期间保持只读的模板索引和角度、距离量化参数。
+ * @param scene 有效场景采样点，调用期间只读且非空。
+ * @param step 参考点之间的正整数步长，沿用原串行采样规则。
+ * @return 每行两个按票数降序排列的计票表下标，票数不足三时使用计票表长度作为哨兵。
+ * @throws std::bad_alloc 工作区分配失败。后台异常由 future 在调用线程重新抛出。 */
+std::vector<std::array<size_t,2>> votePeaks(const PpfModel& prepared,
+        const std::vector<OrientedPoint>& scene, size_t step) {
+    const size_t rows = (scene.size() + step - 1) / step;
+    const size_t cells = prepared.points.size() * prepared.bins;
+    std::vector<std::array<size_t,2>> peaks(rows, {cells, cells});
+    // 高角度分辨率时限制并行计票表合计约 64 MiB，至少保留一份。
+    const size_t budget = (64ull << 20) / (cells * sizeof(unsigned));
+    const size_t workers = std::max<size_t>(1, std::min<size_t>(
+        {rows, budget, 16, std::thread::hardware_concurrency()}));
+    std::atomic<size_t> next{0};
+    /** @brief 在当前工作线程领取参考点，逐桶累加全部选票并写入该行最高两项。
+     * @details 只读借用模板和场景，独占票表与已领取的结果行。票数相同取首项，保留原有顺序。
+     * @throws std::bad_alloc 私有计票表分配失败，所有异步任务在函数退出前汇合。 */
+    const auto run = [&]() {
+        std::vector<unsigned> votes(cells);
+        std::array<int,4> key;
+        float azimuth;
+        for (;;) {
+            const size_t row = next.fetch_add(1, std::memory_order_relaxed);
+            if (row >= rows) break;
+            std::fill(votes.begin(), votes.end(), 0);
+            for (const auto& other : scene) {
+                if (!pairFeature(scene[row * step], other, prepared.angle, prepared.distance, key, azimuth)) continue;
+                const auto found = prepared.pairs.find(key);
+                if (found != prepared.pairs.end())
+                    accumulateVotes(found->second, azimuth, prepared.angle, prepared.bins, votes);
+            }
+            for (auto& peak : peaks[row]) {
+                const auto best = std::max_element(votes.begin(), votes.end());
+                if (*best < 3) break;
+                peak = static_cast<size_t>(best - votes.begin());
+                *best = 0;
+            }
+        }
+    };
+    std::vector<std::future<void>> tasks;
+    for (size_t i = 1; i < workers; ++i)
+        tasks.push_back(std::async(std::launch::async | std::launch::deferred, run));
+    run();
+    for (auto& task : tasks) task.get();
+    return peaks;
+}
+}
+
 /** @brief 复用调用方的粗细场景采样，避免界面重复构建点云，评分规则与单点云入口一致。
+ * @details 按参考点并行投票，按原顺序串行评分，避免共享可变的 GPU 查询缓冲。每帧独立持有工作区。
  * @param prepared 有效只读模板索引。
  * @param scene 有限粗场景点，至少二十点，毫米，调用期间只读。
  * @param fineScene 同坐标系精场景，至少一百个有限点，毫米，调用期间只读。
@@ -297,38 +349,22 @@ std::vector<surface_match::Match> surface_match::find(const PpfModel& prepared,
     const auto& model = prepared.model;
     const auto& fineModel = prepared.fineModel;
     const auto& m = prepared.points;
-    const auto& pairs = prepared.pairs;
     const double voxel = prepared.voxel;
     const int bins = prepared.bins;
     const float angle = prepared.angle;
-    const float distance = prepared.distance;
     const auto s = oriented(scene, voxel, options.sceneSamples);
     if (s.size() < 10) throw std::runtime_error("PPF 场景有效法向点不足");
-    std::array<int,4> key;
-    float azimuth;
     std::vector<Candidate> proposals;
     pcl::KdTreeFLANN<pcl::PointXYZ> tree;
     tree.setInputCloud(scene);
     auto gpu = options.useGpu ? makeGpuSearch(model, scene) : nullptr;
     const size_t step = std::max<size_t>(1, s.size() / 120);
-    std::vector<unsigned> votes(m.size() * bins);
-    for (size_t i = 0; i < s.size(); i += step) {
-        std::fill(votes.begin(), votes.end(), 0);
-        for (const auto& other : s) {
-            if (!pairFeature(s[i], other, angle, distance, key, azimuth)) continue;
-            const auto found = pairs.find(key);
-            if (found == pairs.end()) continue;
-            for (const auto& pair : found->second) {
-                const int bin = (static_cast<int>(std::round((azimuth - pair.azimuth)/angle)) % bins + bins) % bins;
-                ++votes[pair.index * bins + bin];
-            }
-        }
-        // 每个场景参考点保留两项最高票，避免单一局部重复几何垄断候选。
-        for (int k = 0; k < 2; ++k) {
-            const auto best = std::max_element(votes.begin(), votes.end());
-            if (*best < 3) break;
-            const size_t index = static_cast<size_t>(best - votes.begin());
-            *best = 0;
+    const auto peaks = votePeaks(prepared, s, step);
+    proposals.reserve(2 * peaks.size());
+    for (size_t row = 0; row < peaks.size(); ++row) {
+        const size_t i = row * step;
+        for (const size_t index : peaks[row]) {
+            if (index == m.size() * bins) break;
             const auto& reference = m[index / bins];
             const Eigen::Matrix3f rotation = s[i].frame.transpose() *
                 Eigen::AngleAxisf((index % bins) * angle, Eigen::Vector3f::UnitX()).toRotationMatrix() * reference.frame;
