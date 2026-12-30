@@ -1,3 +1,4 @@
+#include "match_workers.h"
 #include "coarse_match.h"
 #include <opencv2/imgproc.hpp>
 #include <Eigen/Geometry>
@@ -207,43 +208,56 @@ std::vector<M> coarsePoses(const Cloud& model,const Cloud& scene,double voxel,co
     std::vector<std::pair<double,M>> ranked;
     int steps=geom?1:int(std::ceil(360/options.angle));
     // 主平面正反面和四个侧视方向。平面法向符号不固定，反面也必须用旋转而非镜像。
-    for (int face=0;face<(geom?2:6);++face) for (int i=0;i<steps;++i) {
-        V axis=face<4?V::UnitX().eval():V::UnitY().eval();
-        float tilt=float(CV_PI)*(face==0?0.f:face==1?1.f:face%2?-.5f:.5f);
-        M rot=M::Identity();
-        rot.block<3,3>(0,0)=(Eigen::AngleAxisf(float(2*CV_PI*i/steps),V::UnitZ())*
-                              Eigen::AngleAxisf(tilt,axis)).toRotationMatrix();
-        M from=rot*base;
-        View m=projectCloud(model,from,pitch,geom?tol:0);
-        if (geom) { primitives(m,s,from,target,pitch,poses); continue; }
-        if (cv::countNonZero(m.mask)<12) continue;
-        // 留出半个模板，允许边缘截断，归一化相关避免只偏向大面积前景。
-        cv::Mat padded,scores;
-        int dx=m.mask.cols/2, dy=m.mask.rows/2;
-        cv::copyMakeBorder(s.mask,padded,dy,dy,dx,dx,cv::BORDER_CONSTANT);
-        if (padded.cols<m.mask.cols || padded.rows<m.mask.rows) continue;
-        cv::matchTemplate(padded,m.mask,scores,cv::TM_CCORR_NORMED);
-        for (int peak=0;peak<std::min(12,options.candidates);++peak) {
-            cv::Point loc;
-            double score;
-            cv::minMaxLoc(scores,nullptr,&score,nullptr,&loc);
-            if (score<0.25) break;
-            cv::circle(scores,loc,std::max(2,std::min(dx,dy)/2),0,-1);
-            cv::Point shift=loc-cv::Point(dx,dy);
-            std::vector<float> dz;
-            for (int y=0;y<m.depth.rows;++y) for (int x=0;x<m.depth.cols;++x) {
-                auto q=shift+cv::Point(x,y);
-                if (unsigned(q.x)>=unsigned(s.depth.cols) || unsigned(q.y)>=unsigned(s.depth.rows)) continue;
-                float z=s.depth.at<float>(q)-m.depth.at<float>(y,x);
-                if (std::isfinite(z)) dz.push_back(z);
+    const size_t count = geom ? 2 : 6 * steps;
+    std::vector<std::vector<M>> perFace(2);
+    std::vector<decltype(ranked)> perView(count);
+    /** @brief 各视角独占投影、相关图和输出，场景投影在所有线程完成前保持只读。
+     * @param next 共享任务计数器，按面编号和角度展开，达到任务总数时退出。 */
+    surface_match::detail::runWorkers(surface_match::detail::workerCount(count), [&](std::atomic<size_t>& next) {
+        for (;;) {
+            const size_t job = next.fetch_add(1, std::memory_order_relaxed);
+            if (job >= count) break;
+            const int face = static_cast<int>(job) / steps, i = static_cast<int>(job) % steps;
+            V axis=face<4?V::UnitX().eval():V::UnitY().eval();
+            float tilt=float(CV_PI)*(face==0?0.f:face==1?1.f:face%2?-.5f:.5f);
+            M rot=M::Identity();
+            rot.block<3,3>(0,0)=(Eigen::AngleAxisf(float(2*CV_PI*i/steps),V::UnitZ())*
+                                  Eigen::AngleAxisf(tilt,axis)).toRotationMatrix();
+            M from=rot*base;
+            View m=projectCloud(model,from,pitch,geom?tol:0);
+            if (geom) { primitives(m,s,from,target,pitch,perFace[face]); continue; }
+            if (cv::countNonZero(m.mask)<12) continue;
+            // 留出半个模板，允许边缘截断，归一化相关避免只偏向大面积前景。
+            cv::Mat padded,scores;
+            int dx=m.mask.cols/2, dy=m.mask.rows/2;
+            cv::copyMakeBorder(s.mask,padded,dy,dy,dx,dx,cv::BORDER_CONSTANT);
+            if (padded.cols<m.mask.cols || padded.rows<m.mask.rows) continue;
+            cv::matchTemplate(padded,m.mask,scores,cv::TM_CCORR_NORMED);
+            for (int peak=0;peak<std::min(12,options.candidates);++peak) {
+                cv::Point loc;
+                double score;
+                cv::minMaxLoc(scores,nullptr,&score,nullptr,&loc);
+                if (score<0.25) break;
+                cv::circle(scores,loc,std::max(2,std::min(dx,dy)/2),0,-1);
+                cv::Point shift=loc-cv::Point(dx,dy);
+                std::vector<float> dz;
+                for (int y=0;y<m.depth.rows;++y) for (int x=0;x<m.depth.cols;++x) {
+                    auto q=shift+cv::Point(x,y);
+                    if (unsigned(q.x)>=unsigned(s.depth.cols) || unsigned(q.y)>=unsigned(s.depth.rows)) continue;
+                    float z=s.depth.at<float>(q)-m.depth.at<float>(y,x);
+                    if (std::isfinite(z)) dz.push_back(z);
+                }
+                if (dz.size()<10) continue;
+                auto mid=dz.begin()+dz.size()/2;
+                std::nth_element(dz.begin(),mid,dz.end());
+                auto t=shift+s.offset-m.offset;
+                perView[job].emplace_back(score,compose(from,target,0,V::Zero(),V(t.x*pitch,t.y*pitch,*mid)));
             }
-            if (dz.size()<10) continue;
-            auto mid=dz.begin()+dz.size()/2;
-            std::nth_element(dz.begin(),mid,dz.end());
-            auto t=shift+s.offset-m.offset;
-            ranked.emplace_back(score,compose(from,target,0,V::Zero(),V(t.x*pitch,t.y*pitch,*mid)));
         }
-    }
+    });
+    // 按原遍历顺序合并，避免同分峰值因线程完成顺序变化而被截断。
+    for (const auto& group : perFace) poses.insert(poses.end(), group.begin(), group.end());
+    for (const auto& group : perView) ranked.insert(ranked.end(), group.begin(), group.end());
     std::sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.first>b.first;});
     for (const auto& item:ranked) {
         if (poses.size()>=128) break;

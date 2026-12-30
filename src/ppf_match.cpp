@@ -20,6 +20,7 @@
 #include <future>
 #include <thread>
 #include "ppf_votes.h"
+#include "match_workers.h"
 
 namespace {
 using surface_match::detail::PairEntry;
@@ -28,18 +29,18 @@ using Cloud = pcl::PointCloud<pcl::PointXYZ>;
 using Normals = pcl::PointCloud<pcl::Normal>;
 using Gicp = pcl::GeneralizedIterativeClosestPoint<pcl::PointXYZ, pcl::PointXYZ>;
 
-/** @brief 使用 PCL 自带的协方差算法，在创建阶段预计算模板局部曲面矩阵。
+/** @brief 使用 PCL 自带的协方差算法，对模板或场景预计算局部曲面矩阵。
  * @details 仅为访问 PCL 保护成员而派生，使用与在线 GICP 相同的默认邻域及正则化参数。
- * 临时搜索树只参与创建，输出矩阵跟随模板对象存活，后续场景只读。 */
+ * 临时搜索树仅在预计算时使用，矩阵由模板或当前帧持有，配准期间只读。 */
 class TemplateGicp : public Gicp {
 public:
-    /** @brief 按模板当前点序计算源点的几何协方差。
-     * @param cloud 粗模板点云，单位毫米，点数至少为 GICP 邻域大小。
-     * @return 与源点逐一对应的协方差数组，供 setSourceCovariances 复用。
-     * @throws std::runtime_error 模板点数不足时抛出。 */
-    MatricesVectorPtr prepareSource(const Cloud::ConstPtr& cloud) {
+    /** @brief 按输入点序计算模板或场景的几何协方差。
+     * @param cloud 只读粗点云，单位毫米，点数至少为 GICP 邻域大小。
+     * @return 与输入点逐一对应的共享协方差数组，供源或目标配准复用。
+     * @throws std::runtime_error 输入点数不足时抛出。 */
+    MatricesVectorPtr prepareCovariances(const Cloud::ConstPtr& cloud) {
         if (cloud->size() < static_cast<size_t>(k_correspondences_))
-            throw std::runtime_error("模板点数不足，无法构建 GICP 协方差");
+            throw std::runtime_error("点数不足，无法构建 GICP 协方差");
         pcl::search::KdTree<pcl::PointXYZ>::Ptr tree(new pcl::search::KdTree<pcl::PointXYZ>);
         tree->setInputCloud(cloud);
         MatricesVectorPtr matrices(new MatricesVector);
@@ -262,7 +263,7 @@ std::shared_ptr<const PpfModel> createPpfModel(const Cloud::ConstPtr& model, con
     auto prepared = std::make_shared<PpfModel>();
     prepared->model = model;
     prepared->fineModel = fineModel;
-    prepared->covariances = TemplateGicp{}.prepareSource(model);
+    prepared->covariances = TemplateGicp{}.prepareCovariances(model);
     prepared->voxel = voxel;
 #ifdef SURFACE_EXTRA_METHODS
     // 投影及基元搜索直接使用模板点云，避免构建无关的二次规模点对表。
@@ -301,7 +302,7 @@ std::vector<std::array<size_t,2>> votePeaks(const PpfModel& prepared,
     // 高角度分辨率时限制并行计票表合计约 64 MiB，至少保留一份。
     const size_t budget = (64ull << 20) / (cells * sizeof(unsigned));
     const size_t workers = std::max<size_t>(1, std::min<size_t>(
-        {rows, budget, 16, std::thread::hardware_concurrency()}));
+        {rows, budget, surface_match::detail::workerCount(rows)}));
     std::atomic<size_t> next{0};
     /** @brief 在当前工作线程领取参考点，逐桶累加全部选票并写入该行最高两项。
      * @details 只读借用模板和场景，独占票表与已领取的结果行。票数相同取首项，保留原有顺序。
@@ -338,7 +339,7 @@ std::vector<std::array<size_t,2>> votePeaks(const PpfModel& prepared,
 }
 
 /** @brief 复用调用方的粗细场景采样，避免界面重复构建点云，评分规则与单点云入口一致。
- * @details 按所选算法生成候选，PPF 按参考点并行投票。按质心分组轮选候选，最终按场景支持点重叠去重，按原顺序串行评分，避免共享可变的 GPU 查询缓冲。每帧独立持有工作区。
+ * @details 按所选算法生成候选，PPF 按参考点并行投票。按质心分组轮选候选，最终按场景支持点重叠去重，CPU 并行精修评分后顺序合并，GPU 串行执行，避免共享可变的 GPU 查询缓冲。每帧独立持有工作区。
  * @param prepared 有效只读模板索引。
  * @param scene 有限粗场景点，至少二十点，毫米，调用期间只读。
  * @param fineScene 同坐标系精场景，至少一百个有限点，毫米，调用期间只读。
@@ -432,58 +433,84 @@ std::vector<surface_match::Match> surface_match::find(const PpfModel& prepared,
         }
         if (selected.size() == before) break;
     }
-    pcl::GeneralizedIterativeClosestPoint<pcl::PointXYZ, pcl::PointXYZ> gicp;
-    gicp.setInputSource(model);
-    // PCL 设置源点云时会清空协方差，因此必须在其后传入预计算结果。
-    gicp.setSourceCovariances(prepared.covariances);
-    gicp.setInputTarget(scene);
-    gicp.setMaxCorrespondenceDistance(options.distance);
-    gicp.setMaximumIterations(35);
-    gicp.setMaximumOptimizerIterations(12);
     const auto coarseNormals = sceneNormals(scene, voxel);
+    // 场景邻域与初始位姿无关，同一帧只计算一次，所有优化器只读访问。
+    const auto targetCovariances = TemplateGicp{}.prepareCovariances(scene);
+    std::vector<Eigen::Matrix4f> refined(selected.size(), Eigen::Matrix4f::Zero());
+    /** @brief 每个工作线程复用私有优化器，保留单个候选的迭代和点序。
+     * @param next 共享计数器，领取的下标仅由当前线程写入，越界即退出。 */
+    detail::runWorkers(options.useGpu ? 1 : detail::workerCount(selected.size()), [&](std::atomic<size_t>& next) {
+        Gicp gicp;
+        gicp.setInputSource(model);
+        gicp.setSourceCovariances(prepared.covariances);
+        gicp.setInputTarget(scene);
+        gicp.setTargetCovariances(targetCovariances);
+        gicp.setMaxCorrespondenceDistance(options.distance);
+        gicp.setMaximumIterations(35);
+        gicp.setMaximumOptimizerIterations(12);
+        for (;;) {
+            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= selected.size()) break;
+            const auto& candidate = selected[i];
+            Cloud aligned;
+            gicp.align(aligned, candidate.pose);
+            Eigen::Matrix4f pose = gicp.hasConverged() ? gicp.getFinalTransformation() : candidate.pose;
+            if (pose.allFinite())
+                refined[i] = robustRefine(model, scene, tree, coarseNormals, pose, voxel, options, gpu.get());
+            else
+                refined[i] = pose;
+        }
+    });
     std::vector<Eigen::Matrix4f> poses;
-    for (const auto& candidate : selected) {
-        Cloud aligned;
-        gicp.align(aligned, candidate.pose);
-        Eigen::Matrix4f pose = gicp.hasConverged() ? gicp.getFinalTransformation() : candidate.pose;
-        if (!pose.allFinite()) continue;
-        pose = robustRefine(model, scene, tree, coarseNormals, pose, voxel, options, gpu.get());
-
+    for (const auto& pose : refined)
         if (pose.allFinite()) poses.push_back(pose);
-    }
-    // 在高分辨率点云上重新计算法向并收敛最终位姿，粗配准采样不限制最终精度。
+    if (poses.empty()) return {};
+
     pcl::KdTreeFLANN<pcl::PointXYZ> fineTree;
     fineTree.setInputCloud(fineScene);
     auto fineGpu = options.useGpu ? makeGpuSearch(fineModel, fineScene) : nullptr;
     const auto fineNormals = sceneNormals(fineScene, std::min(voxel, 2.0));
-    std::vector<Match> ranked;
-    // 每个候选保存唯一场景点索引，避免多个模板点命中同一场景点时重复计数。
-    std::vector<std::vector<int>> supports;
-    std::vector<int> index(1);
-    std::vector<float> squared(1);
-    for (const auto& initial : poses) {
-        const auto pose = robustRefine(fineModel, fineScene, fineTree, fineNormals, initial,
-                                       std::min(voxel, 2.0), options, fineGpu.get());
-        if (!pose.allFinite()) continue;
-        std::vector<int> supportPoints;
-        int hits = 0;
-        double sum = 0;
-        for (const auto& point : *fineModel) {
-            const Eigen::Vector4f p = pose * point.getVector4fMap();
-            if (fineTree.nearestKSearch(pcl::PointXYZ(p.x(), p.y(), p.z()), 1, index, squared) == 1 &&
-                squared[0] <= options.distance * options.distance) {
-                supportPoints.push_back(index[0]);
-                ++hits;
-                sum += squared[0];
+    std::vector<Match> scored(poses.size());
+    std::vector<std::vector<int>> points(poses.size());
+    /** @brief 在只读场景索引上独立精修并评分，查询缓冲区由各线程独占。
+     * @param next 共享的位姿索引计数器，超出位姿数量时停止领取。 */
+    detail::runWorkers(options.useGpu ? 1 : detail::workerCount(poses.size()), [&](std::atomic<size_t>& next) {
+        std::vector<int> index(1);
+        std::vector<float> squared(1);
+        for (;;) {
+            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= poses.size()) break;
+            const auto pose = robustRefine(fineModel, fineScene, fineTree, fineNormals, poses[i],
+                                           std::min(voxel, 2.0), options, fineGpu.get());
+            if (!pose.allFinite()) continue;
+            std::vector<int> supportPoints;
+            int hits = 0;
+            double sum = 0;
+            for (const auto& point : *fineModel) {
+                const Eigen::Vector4f p = pose * point.getVector4fMap();
+                if (fineTree.nearestKSearch(pcl::PointXYZ(p.x(), p.y(), p.z()), 1, index, squared) == 1 &&
+                    squared[0] <= options.distance * options.distance) {
+                    supportPoints.push_back(index[0]);
+                    ++hits;
+                    sum += squared[0];
+                }
+            }
+            const double score = double(hits) / fineModel->size();
+            if (hits && score >= minScore) {
+                scored[i] = {pose, score, hits, std::sqrt(sum / hits)};
+                std::sort(supportPoints.begin(), supportPoints.end());
+                supportPoints.erase(std::unique(supportPoints.begin(), supportPoints.end()), supportPoints.end());
+                points[i] = std::move(supportPoints);
             }
         }
-        const double score = double(hits) / fineModel->size();
-        if (hits && score >= minScore) {
-            ranked.push_back({pose, score, hits, std::sqrt(sum / hits)});
-            std::sort(supportPoints.begin(), supportPoints.end());
-            supportPoints.erase(std::unique(supportPoints.begin(), supportPoints.end()), supportPoints.end());
-            supports.push_back(std::move(supportPoints));
-        }
+    });
+    // 合格结果必有支持点。按输入顺序压缩，保证同分候选的去重优先级不受调度影响。
+    std::vector<Match> ranked;
+    std::vector<std::vector<int>> supports;
+    for (size_t i = 0; i < points.size(); ++i) {
+        if (points[i].empty()) continue;
+        ranked.push_back(scored[i]);
+        supports.push_back(std::move(points[i]));
     }
     std::vector<size_t> order;
     for (size_t i = 0; i < ranked.size(); ++i) order.push_back(i);

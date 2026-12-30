@@ -139,3 +139,35 @@ rgbd_surface_match.exe `
 ## 当前限制
 
 几何 GUI 已支持 FPFH/RANSAC 与 PPF 全局搜索两种模式，输出得分最高的单个位姿。点云页使用 Qt 绘制正交投影；本机 PCL 附带的 VTK 缺少 Qt 集成模块，暂未使用 VTK 控件。真实应用前应收集多帧已知位姿样本，统计检出率与误差，并针对物体区域优化分割和全局匹配。
+
+## 多目标并行与复测
+
+PPF 投票、几何基元正反面、多视角模板和 CPU 候选精配准按阶段并行。默认每阶段最多使用 8 个工作线程，包含调用线程，实际数量受硬件、任务数和投票表内存限制。启动程序前可设置环境变量 `SURFACE_MATCH_THREADS` 为 1 至 16，设为 1 可串行复测这些阶段。此设置不限制 PCL、OpenCV 等库的内部线程。CUDA 精配准仍逐候选执行。
+
+在项目根目录用 PowerShell 运行以下命令，可对比原生库单线程与八线程输出。先构建 C# Release 版本，确保依赖 DLL 位于构建目录。测试默认生成三个工件，每种算法预热一次并测量三次，按返回顺序保存位姿、覆盖率、命中数和 RMSE。命令会覆盖测试目录中同名前缀的记录。
+
+```powershell
+$fw = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319"
+& "$fw\csc.exe" /nologo /codepage:65001 /platform:x64 /nowarn:0649 /r:System.Xaml.dll /r:$fw\WPF\PresentationCore.dll /r:$fw\WPF\WindowsBase.dll /out:build-csharp\Release\Check.exe csharp\SurfaceModel.cs csharp\WpfDemo\CloudIO.cs tests\ParallelMatchCheck.cs
+if ($LASTEXITCODE) { throw "测试编译失败" }
+$previous = $env:SURFACE_MATCH_THREADS
+Push-Location build-csharp\Release
+try {
+    foreach ($n in 1,8) {
+        $env:SURFACE_MATCH_THREADS = "$n"
+        .\Check.exe "run$n-"
+        if ($LASTEXITCODE) { throw "匹配测试失败" }
+    }
+    foreach ($k in 1..3) {
+        $hashes = Get-FileHash "run[18]-$k-[0-3].bin"
+        if ($hashes.Count -ne 8 -or ($hashes.Hash | Sort-Object -Unique | Measure-Object).Count -ne 1) {
+            throw "算法 $k 的输出不一致"
+        }
+    }
+} finally {
+    Pop-Location
+    $env:SURFACE_MATCH_THREADS = $previous
+}
+```
+
+现场复测可在输出前缀后追加模板、场景两个 PLY 路径。测试固定使用场景 Z 范围 600 至 700 毫米、体素 6 毫米、模板采样 180、场景采样 1000、最大对应距离 15 毫米、覆盖率 0.6、最多 4 个目标。现场需另核实命中数量，空结果相同不能证明精度。
