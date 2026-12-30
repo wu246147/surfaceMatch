@@ -34,7 +34,7 @@ namespace SurfaceMatching
     public sealed class SurfaceModel : SafeHandleZeroOrMinusOneIsInvalid
     {
         private const string Library = "SurfaceMatchNative.dll";
-        private const int Capacity = 4; // 与 PpfOptions 默认候选上限一致。
+        private const int Capacity = 4; // 旧接口默认最多返回四个结果。
         private const int Stride = 19; // 矩阵16项和三项评分数据。
 
         /// <summary>供封送器创建空句柄，成功接收原生返回值后由 SafeHandle 接管释放责任。</summary>
@@ -130,10 +130,28 @@ namespace SurfaceMatching
         /// <exception cref="InvalidOperationException">输入无效、特征不足或原生配准失败。</exception>
         public Match[] findModel(float[] xyz, double minScore, double distance, int sceneSamples)
         {
+            return findModel(xyz, minScore, distance, sceneSamples, Capacity);
+        }
+
+        /// <summary>同步匹配一帧场景，沿用建模体素，按覆盖率降序返回去重结果。耗时计算建议放在工作线程。</summary>
+        /// <param name="xyz">非空连续 XYZ 毫米坐标，全部有限，粗细采样后至少分别有20和100点。</param>
+        /// <param name="minScore">最低覆盖率，取零到一。</param>
+        /// <param name="distance">配准及评分的最大对应距离，正有限毫米值。</param>
+        /// <param name="sceneSamples">PPF 场景采样点数上限，整数 100 至 10000，仅影响当前帧投票。</param>
+        /// <param name="numMatches">本帧最多返回的产品数，整数 1 至 10，影响分区域精配准预算。</param>
+        /// <exception cref="ArgumentOutOfRangeException">产品数量超出范围。</exception>
+        /// <remarks>同步调用期间不得修改输入数组或释放模型。输出由调用方持有。</remarks>
+        /// <returns>最多指定数量的独立结果，无合格目标时为空数组。</returns>
+        /// <exception cref="ArgumentNullException">场景数组为空引用。</exception>
+        /// <exception cref="ObjectDisposedException">模型已关闭。</exception>
+        /// <exception cref="InvalidOperationException">输入无效、特征不足或原生配准失败。</exception>
+        public Match[] findModel(float[] xyz, double minScore, double distance, int sceneSamples, int numMatches)
+        {
+            if (numMatches < 1 || numMatches > 10) throw new ArgumentOutOfRangeException("numMatches", "查找数量须为 1 至 10");
             if (xyz == null) throw new ArgumentNullException("xyz");
             var error = new byte[1024];
-            var data = new double[Capacity * Stride];
-            int count = Find(this, xyz, xyz.Length, minScore, distance, sceneSamples, data, Capacity, error);
+            var data = new double[numMatches * Stride];
+            int count = Find(this, xyz, xyz.Length, minScore, distance, sceneSamples, data, numMatches, error);
             if (count < 0) throw new InvalidOperationException(Encoding.UTF8.GetString(error).TrimEnd('\0'));
             var results = new Match[count];
             for (int i = 0; i < count; ++i) results[i] = new Match(data, i * Stride);

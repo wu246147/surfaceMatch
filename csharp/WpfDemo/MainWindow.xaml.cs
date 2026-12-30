@@ -157,12 +157,12 @@ namespace WpfDemo
             return io;
         }
 
-        /// <summary>在界面线程检查 PPF 采样点数，拒绝小数和越界值，避免隐式取整改变用户设置。</summary>
-        /// <param name="box">当前阶段的非空采样上限输入框。</param>
+        /// <summary>在界面线程检查采样或查找数量，拒绝小数和越界值，避免隐式取整改变用户设置。</summary>
+        /// <param name="box">当前阶段的非空数量输入框。</param>
         /// <param name="name">错误提示使用的参数名称。</param>
-        /// <param name="min">允许的最少点数，含边界。</param>
-        /// <param name="max">允许的最多点数，含边界。</param>
-        /// <returns>传给原生 PPF 的整数采样上限。</returns>
+        /// <param name="min">允许的最小数量，含边界。</param>
+        /// <param name="max">允许的最大数量，含边界。</param>
+        /// <returns>校验通过的整数上限。</returns>
         /// <exception cref="ArgumentException">输入不是范围内的整数，焦点返回输入框。</exception>
         private static int SampleLimit(TextBox box, string name, int min, int max)
         {
@@ -172,7 +172,7 @@ namespace WpfDemo
             throw new ArgumentException($"{name}须为 {min} 到 {max} 之间的整数");
         }
 
-        /// <summary>串行调度读盘与 C# SDK 调用。建模读取模板点数上限，查找单独读取场景点数上限。场景先按范围裁剪并显示，少于一百点时跳过配准。界面线程提交结果，失败时恢复输入，关闭请求延迟至后台退出。</summary>
+        /// <summary>串行调度读盘与 C# SDK 调用。建模读取模板点数上限，查找读取场景采样及产品数量上限。场景先按范围裁剪并显示，少于一百点时跳过配准。界面线程提交结果，失败时恢复输入，关闭请求延迟至后台退出。</summary>
         /// <param name="sender">创建或查找按钮，用于选择 SDK 入口。</param>
         /// <param name="e">点击事件，传给结果清理流程。</param>
         private async void Run(object sender, RoutedEventArgs e)
@@ -185,6 +185,7 @@ namespace WpfDemo
                 float voxel = (float)Number(Voxel, "体素边长", .1, 1000);
                 int samples = create ? SampleLimit(ModelSamples, "模板采样上限", 50, 3000)
                                      : SampleLimit(SceneSamples, "场景采样上限", 100, 10000);
+                int numMatches = create ? 0 : SampleLimit(NumMatches, "最多查找数量", 1, 10);
                 double minScore = create ? 0 : Number(Threshold, "最低得分", 0, 1);
                 double distance = create ? 0 : Number(Distance, "对应距离", .1, 10000);
                 if (create) InvalidateModel(sender,e); else ClearScene(sender,e);
@@ -214,7 +215,7 @@ namespace WpfDemo
                     Viewer.ShowCloud(scene, null, null);
                     if (points.Length < 300)
                         throw new ArgumentException("过滤后场景不足 100 点，请检查坐标范围及采样步长");
-                    matches = await Task.Run(() => model.findModel(points, minScore, distance, samples));
+                    matches = await Task.Run(() => model.findModel(points, minScore, distance, samples, numMatches));
                     Timing.Text = $"建模 {createMs} ms    读取 {readMs} ms    查找 {timer.ElapsedMilliseconds} ms";
                     for (int i=0; i<matches.Length; i++)
                         Results.Items.Add($"目标 {i+1}     {matches[i].Score:P2}     RMSE  {matches[i].Rmse:F3} mm");

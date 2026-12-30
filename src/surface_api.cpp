@@ -69,7 +69,7 @@ SM_API Model* __cdecl createModel(const float* xyz, int length, float voxel, cha
  * @param distance 正的有限对应距离上限，毫米，同时参与配准和评分。
  * @param sceneSamples 当前帧参与 PPF 投票的场景点数上限，整数100至10000。
  * @param output 调用方独占的可写数组，每项依次为行优先矩阵16项、覆盖率、内点数、RMSE毫米。
- * @param capacity 输出可容纳的目标数，至少一，每目标占19个 double。
+ * @param capacity 输出可容纳的目标数，至少一，每目标占19个 double，精配准预算随容量增加至最多30个。
  * @param error 可空的1024字节独占输出区，失败时接收以零结尾的 UTF-8 信息。
  * @return 写入目标数，零表示无合格结果，负一表示参数或算法异常。 */
 SM_API int __cdecl findModelWithSamples(const Model* model, const float* xyz, int length,
@@ -81,6 +81,8 @@ SM_API int __cdecl findModelWithSamples(const Model* model, const float* xyz, in
         if (sceneSamples < 100 || sceneSamples > 10000)
             throw std::invalid_argument("场景采样上限须为100至10000的整数");
         PpfOptions options;
+        // 每个请求目标预留三个候选，至少四个；限制大缓冲区触发的精配准开销。
+        options.candidates = capacity >= 10 ? 30 : (capacity == 1 ? 4 : capacity * 3);
         options.sceneSamples = sceneSamples;
         options.distance = distance;
         const auto matches = surface_match::find(**model, copyCloud(xyz, length), options, minScore);
@@ -108,7 +110,7 @@ SM_API int __cdecl findModelWithSamples(const Model* model, const float* xyz, in
  * @param minScore 最小模板覆盖率，闭区间零到一。
  * @param distance 正的有限对应距离上限，毫米，同时参与配准和评分。
  * @param output 调用方独占的可写数组，每项依次为行优先矩阵16项、覆盖率、内点数、RMSE毫米。
- * @param capacity 输出可容纳的目标数，至少一，每目标占19个 double。
+ * @param capacity 输出可容纳的目标数，至少一，每目标占19个 double，精配准预算随容量增加至最多30个。
  * @param error 可空的1024字节独占输出区，失败时接收以零结尾的 UTF-8 信息。
  * @return 写入目标数，零表示无合格结果，负一表示参数或算法异常。 */
 SM_API int __cdecl findModel(const Model* model, const float* xyz, int length,

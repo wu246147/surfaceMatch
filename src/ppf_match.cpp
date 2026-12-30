@@ -331,7 +331,7 @@ std::vector<std::array<size_t,2>> votePeaks(const PpfModel& prepared,
 }
 
 /** @brief 复用调用方的粗细场景采样，避免界面重复构建点云，评分规则与单点云入口一致。
- * @details 按参考点并行投票，按原顺序串行评分，避免共享可变的 GPU 查询缓冲。每帧独立持有工作区。
+ * @details 按参考点并行投票，按质心分组轮选候选，最终按场景支持点重叠去重，按原顺序串行评分，避免共享可变的 GPU 查询缓冲。每帧独立持有工作区。
  * @param prepared 有效只读模板索引。
  * @param scene 有限粗场景点，至少二十点，毫米，调用期间只读。
  * @param fineScene 同坐标系精场景，至少一百个有限点，毫米，调用期间只读。
@@ -376,15 +376,46 @@ std::vector<surface_match::Match> surface_match::find(const PpfModel& prepared,
     }
     if (proposals.empty()) return {};
     std::sort(proposals.begin(), proposals.end(), [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
-    std::vector<Candidate> selected;
+    // 用实际质心划分空间区域，模板原点可能远离零件。半径只影响名额分配，不作为最终去重条件。
+    Eigen::Vector4f center;
+    pcl::compute3DCentroid(*fineModel, center);
+    double radius = 0;
+    for (const auto& point : *fineModel)
+        radius = std::max(radius, double((point.getVector4fMap() - center).norm()));
+    const double clusterDistance = std::max(2 * voxel, 0.5 * radius);
+    const size_t budget = static_cast<size_t>(options.candidates);
+    std::vector<std::vector<Candidate>> groups;
     for (const auto& item : proposals) {
-        bool duplicate = false;
-        for (const auto& prior : selected) {
-            if ((prior.pose.block<3,1>(0,3) - item.pose.block<3,1>(0,3)).norm() < voxel * 2 &&
-                (prior.pose.block<3,3>(0,0) - item.pose.block<3,3>(0,0)).norm() < 0.3f) duplicate = true;
+        const Eigen::Vector4f position = item.pose * center;
+        size_t g = 0;
+        while (g < groups.size() &&
+               (groups[g].front().pose * center - position).norm() >= clusterDistance) ++g;
+        if (g == groups.size()) {
+            // 排序后每组首项得分最高，限制区域数，给同一区域的不同姿态留出精配准名额。
+            if (g >= (budget + 1) / 2) continue;
+            groups.emplace_back();
         }
-        if (!duplicate) selected.push_back(item);
-        if (selected.size() >= static_cast<size_t>(options.candidates)) break;
+        auto& group = groups[g];
+        if (group.size() >= budget) continue;
+        bool duplicate = false;
+        for (const auto& prior : group) {
+            if ((prior.pose * center - position).norm() < voxel * 2 &&
+                (prior.pose.block<3,3>(0,0) - item.pose.block<3,3>(0,0)).norm() < 0.3f) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) group.push_back(item);
+    }
+    // 每轮各区域最多提交一个候选，区域不足时继续用后续姿态补足预算。
+    std::vector<Candidate> selected;
+    for (size_t round = 0; selected.size() < budget; ++round) {
+        const size_t before = selected.size();
+        for (const auto& group : groups) {
+            if (round < group.size()) selected.push_back(group[round]);
+            if (selected.size() == budget) break;
+        }
+        if (selected.size() == before) break;
     }
     pcl::GeneralizedIterativeClosestPoint<pcl::PointXYZ, pcl::PointXYZ> gicp;
     gicp.setInputSource(model);
@@ -411,41 +442,64 @@ std::vector<surface_match::Match> surface_match::find(const PpfModel& prepared,
     auto fineGpu = options.useGpu ? makeGpuSearch(fineModel, fineScene) : nullptr;
     const auto fineNormals = sceneNormals(fineScene, std::min(voxel, 2.0));
     std::vector<Match> ranked;
+    // 每个候选保存唯一场景点索引，避免多个模板点命中同一场景点时重复计数。
+    std::vector<std::vector<int>> supports;
     std::vector<int> index(1);
     std::vector<float> squared(1);
     for (const auto& initial : poses) {
         const auto pose = robustRefine(fineModel, fineScene, fineTree, fineNormals, initial,
                                        std::min(voxel, 2.0), options, fineGpu.get());
         if (!pose.allFinite()) continue;
+        std::vector<int> supportPoints;
         int hits = 0;
         double sum = 0;
         for (const auto& point : *fineModel) {
             const Eigen::Vector4f p = pose * point.getVector4fMap();
             if (fineTree.nearestKSearch(pcl::PointXYZ(p.x(), p.y(), p.z()), 1, index, squared) == 1 &&
                 squared[0] <= options.distance * options.distance) {
+                supportPoints.push_back(index[0]);
                 ++hits;
                 sum += squared[0];
             }
         }
         const double score = double(hits) / fineModel->size();
-        if (hits && score >= minScore) ranked.push_back({pose, score, hits, std::sqrt(sum / hits)});
+        if (hits && score >= minScore) {
+            ranked.push_back({pose, score, hits, std::sqrt(sum / hits)});
+            std::sort(supportPoints.begin(), supportPoints.end());
+            supportPoints.erase(std::unique(supportPoints.begin(), supportPoints.end()), supportPoints.end());
+            supports.push_back(std::move(supportPoints));
+        }
     }
-    std::sort(ranked.begin(), ranked.end(), [](const Match& a, const Match& b) {
+    std::vector<size_t> order;
+    for (size_t i = 0; i < ranked.size(); ++i) order.push_back(i);
+    std::stable_sort(order.begin(), order.end(), [&ranked](size_t i, size_t j) {
+        const auto& a = ranked[i];
+        const auto& b = ranked[j];
         return a.score == b.score ? a.rmse < b.rmse : a.score > b.score;
     });
-    // 以变换后的模板质心判断重复，避免模板原点远离工件时旋转放大平移差。
-    Eigen::Vector4f center;
-    pcl::compute3DCentroid(*fineModel, center);
     std::vector<Match> results;
-    for (const auto& item : ranked) {
+    std::vector<size_t> kept;
+    for (size_t i : order) {
         bool duplicate = false;
-        for (const auto& prior : results) {
-            if ((prior.pose * center - item.pose * center).norm() < 2 * voxel) {
+        for (size_t j : kept) {
+            const auto& a = supports[i];
+            const auto& b = supports[j];
+            size_t x = 0, y = 0, common = 0;
+            while (x < a.size() && y < b.size()) {
+                if (a[x] < b[y]) ++x;
+                else if (a[x] > b[y]) ++y;
+                else { ++common; ++x; ++y; }
+            }
+            // 较小支持集过半被更优结果覆盖时视为重复，保留相邻但支持点独立的零件。
+            if (common > std::min(a.size(), b.size()) / 2) {
                 duplicate = true;
                 break;
             }
         }
-        if (!duplicate) results.push_back(item);
+        if (!duplicate) {
+            kept.push_back(i);
+            results.push_back(ranked[i]);
+        }
     }
     return results;
 }

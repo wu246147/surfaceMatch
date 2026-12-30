@@ -48,7 +48,7 @@
      </DockPanel>
      <UniformGrid Columns="4" Name="ZPanel"><Label Content="最小 Z"/><TextBox Name="ZMin" Text="1900"/><Label Content="最大 Z"/><TextBox Name="ZMax" Text="2700"/></UniformGrid>
      <TextBlock Style="{StaticResource Section}" Text="02   匹配参数"/>
-     <UniformGrid Columns="4"><Label Content="体素 (mm)"/><TextBox Name="Voxel" Text="6" TextChanged="InvalidateModel"/><Label Content="距离 (mm)" ToolTip="精配准最大对应距离"/><TextBox Name="Distance" Text="35"/><Label Content="最低得分"/><TextBox Name="Threshold" Text="0.6"/><TextBlock Text="0 – 1" Margin="6,0" Foreground="#667D91"/></UniformGrid>
+     <UniformGrid Columns="4"><Label Content="体素 (mm)"/><TextBox Name="Voxel" Text="6" TextChanged="InvalidateModel"/><Label Content="距离 (mm)" ToolTip="精配准最大对应距离"/><TextBox Name="Distance" Text="35"/><Label Content="最低得分"/><TextBox Name="Threshold" Text="0.6"/><Label Content="最多查找"/><TextBox Name="NumMatches" Text="5" ToolTip="最多返回的产品数量（1–10），下次查找生效"/></UniformGrid>
      <UniformGrid Columns="4">
       <TextBlock Margin="4,0,0,0" Text="模板采样上限"/>
       <TextBox Name="ModelSamples" Text="450" TextChanged="InvalidateModel" ToolTip="模板采样上限（50–3000），修改后需重新创建模型"/>
