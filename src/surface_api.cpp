@@ -4,7 +4,12 @@
 #include <stdexcept>
 
 namespace {
-using Model = std::shared_ptr<const PpfModel>;
+/** @brief 由托管安全句柄独占的原生模型，绑定算法和只读模板，防止查找时误用其他索引。
+ * @details 创建后仅供只读查找，调用方须等待全部调用结束后通过 releaseModel 释放一次。 */
+struct Model {
+    std::shared_ptr<const PpfModel> prepared; ///< 共享持有粗细点云、协方差及可选点对表。
+    int method; ///< 建模时选定的算法，1 为 PPF，2 为多视角模板，3 为几何基元。
+};
 
 /** @brief 将托管连续坐标复制到对齐的 PCL 存储，避免保留托管地址。
  * @param xyz 调用期间只读的毫米坐标，按 XYZ 交错，至少有 length 个元素。
@@ -32,26 +37,40 @@ void report(char* error, const char* message) noexcept {
 
 #define SM_API extern "C" __declspec(dllexport)
 
-/** @brief 生成可跨帧复用的只读 PPF 索引和配准数据，输入坐标仅在调用期间借用。
+/** @brief 按选定算法生成可跨帧复用的配准数据和可选 PPF 索引，输入坐标仅在调用期间借用。
  * @param xyz 非空的模板 XYZ 交错数组，坐标有限，单位毫米。
  * @param length 数组元素数，三的倍数，粗细采样后至少分别保留20和100点。
  * @param voxel 正的粗体素边长，毫米，须可表示为有限正浮点数。
+ * @param method 算法编号，1 为 PPF，2 为多视角模板，3 为几何基元。
  * @param modelSamples 参与 PPF 索引的模板点数上限，整数50至3000，不限制精配准点数。
  * @param error 可空的1024字节独占输出区，失败时接收以零结尾的 UTF-8 信息。
  * @return 成功返回由调用方用 releaseModel 释放一次的句柄，异常时返回空。 */
-SM_API Model* __cdecl createModelWithSamples(const float* xyz, int length, float voxel, int modelSamples, char* error) noexcept {
+SM_API Model* __cdecl createModelForMethod(const float* xyz, int length, float voxel, int modelSamples, int method, char* error) noexcept {
     try {
         if (modelSamples < 50 || modelSamples > 3000)
             throw std::invalid_argument("模板采样上限须为50至3000的整数");
         PpfOptions options;
+        if (method < 1 || method > 3) throw std::invalid_argument("无效的粗定位算法");
+        options.method = method;
         options.modelSamples = modelSamples;
-        return new Model(surface_match::create(copyCloud(xyz, length), voxel, options));
+        return new Model{surface_match::create(copyCloud(xyz, length), voxel, options), method};
     } catch (const std::exception& e) { report(error, e.what()); }
       catch (...) { report(error, "建模发生未知异常"); }
     return nullptr;
 }
 
-/** @brief 兼容旧接口，按默认模板采样上限生成可跨帧复用的只读 PPF 索引和配准数据，输入坐标仅在调用期间借用。
+/** @brief 保留原采样建模入口，固定使用 PPF 并沿用统一的异常转换。
+ * @param xyz 调用期间只读的有限 XYZ 毫米数组。
+ * @param length 元素数，至少三百且为三的倍数。
+ * @param voxel 正有限粗体素边长，毫米。
+ * @param modelSamples 模板采样上限，50 至 3000。
+ * @param error 可空的独占输出区，非空时至少 1024 字节，失败时写入 UTF-8 信息。
+ * @return 成功时由调用方通过 releaseModel 释放，失败时为空。 */
+SM_API Model* __cdecl createModelWithSamples(const float* xyz, int length, float voxel, int modelSamples, char* error) noexcept {
+    return createModelForMethod(xyz, length, voxel, modelSamples, 1, error);
+}
+
+/** @brief 兼容旧接口，按默认模板采样上限使用 PPF 生成可跨帧复用的配准数据和可选 PPF 索引，输入坐标仅在调用期间借用。
  * @param xyz 非空的模板 XYZ 交错数组，坐标有限，单位毫米。
  * @param length 数组元素数，三的倍数，粗细采样后至少分别保留20和100点。
  * @param voxel 正的粗体素边长，毫米，须可表示为有限正浮点数。
@@ -61,7 +80,7 @@ SM_API Model* __cdecl createModel(const float* xyz, int length, float voxel, cha
     return createModelWithSamples(xyz, length, voxel, PpfOptions{}.modelSamples, error);
 }
 
-/** @brief 在单帧场景执行 PPF 投票、GICP 和鲁棒点到面配准，按覆盖率降序写出结果。
+/** @brief 在单帧场景按模型绑定的算法执行粗定位、GICP 和鲁棒点到面配准，按覆盖率降序写出结果。
  * @param model 有效建模句柄，调用结束前禁止释放。
  * @param xyz 场景连续 XYZ 数组，有限毫米坐标，仅调用期间借用。
  * @param length 数组元素数，三的倍数，采样后须满足核心点数要求。
@@ -83,9 +102,10 @@ SM_API int __cdecl findModelWithSamples(const Model* model, const float* xyz, in
         PpfOptions options;
         // 每个请求目标预留三个候选，至少四个；限制大缓冲区触发的精配准开销。
         options.candidates = capacity >= 10 ? 30 : (capacity == 1 ? 4 : capacity * 3);
+        options.method = model->method;
         options.sceneSamples = sceneSamples;
         options.distance = distance;
-        const auto matches = surface_match::find(**model, copyCloud(xyz, length), options, minScore);
+        const auto matches = surface_match::find(*model->prepared, copyCloud(xyz, length), options, minScore);
         int count = 0;
         for (const auto& match : matches) {
             if (count == capacity) break;
@@ -103,7 +123,7 @@ SM_API int __cdecl findModelWithSamples(const Model* model, const float* xyz, in
     return -1;
 }
 
-/** @brief 兼容旧接口，使用默认场景采样上限在单帧场景执行 PPF 投票、GICP 和鲁棒点到面配准，按覆盖率降序写出结果。
+/** @brief 兼容旧接口，使用默认场景采样上限在单帧场景按模型绑定的算法执行粗定位、GICP 和鲁棒点到面配准，按覆盖率降序写出结果。
  * @param model 有效建模句柄，调用结束前禁止释放。
  * @param xyz 场景连续 XYZ 数组，有限毫米坐标，仅调用期间借用。
  * @param length 数组元素数，三的倍数，采样后须满足核心点数要求。

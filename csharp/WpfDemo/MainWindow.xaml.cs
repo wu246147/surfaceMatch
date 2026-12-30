@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
@@ -25,6 +25,7 @@ namespace WpfDemo
         public MainWindow()
         {
             InitializeComponent();
+            Algorithm.SelectedIndex = 0;
             Viewer.PickChanged += text => Coordinates.Text = text;
             Mode.SelectedIndex = 2;
             ScenePath.TextChanged += ClearScene;
@@ -70,7 +71,16 @@ namespace WpfDemo
             field.Text = dialog.FileName;
         }
 
-        /// <summary>模板路径、体素或模板采样上限变化后立即释放旧索引并清空依赖结果，防止使用旧参数查找。</summary>
+        /// <summary>在界面线程切换粗定位方法，仅 PPF 开放点对采样输入。释放旧句柄并清空关联结果，后台任务运行时输入区禁用。</summary>
+        /// <param name="sender">粗定位算法下拉框。</param>
+        /// <param name="e">选择变化事件，传给模板失效处理。</param>
+        private void SwitchAlgorithm(object sender, SelectionChangedEventArgs e)
+        {
+            ModelSamples.IsEnabled = SceneSamples.IsEnabled = Algorithm.SelectedIndex == 0;
+            InvalidateModel(sender, e);
+        }
+
+        /// <summary>算法、模板路径、体素或模板采样上限变化后立即释放旧索引并清空依赖结果，防止使用旧参数查找。</summary>
         /// <param name="sender">触发变更的输入控件。</param>
         /// <param name="e">文本或选择变化事件。</param>
         private void InvalidateModel(object sender, RoutedEventArgs e)
@@ -172,7 +182,7 @@ namespace WpfDemo
             throw new ArgumentException($"{name}须为 {min} 到 {max} 之间的整数");
         }
 
-        /// <summary>串行调度读盘与 C# SDK 调用。建模读取模板点数上限，查找读取场景采样及产品数量上限。场景先按范围裁剪并显示，少于一百点时跳过配准。界面线程提交结果，失败时恢复输入，关闭请求延迟至后台退出。</summary>
+        /// <summary>串行调度读盘与 C# SDK 调用。建模绑定当前算法，仅 PPF 读取模板点数上限，查找读取场景采样及产品数量上限。场景先按范围裁剪并显示，少于一百点时跳过配准。界面线程提交结果，失败时恢复输入，关闭请求延迟至后台退出。</summary>
         /// <param name="sender">创建或查找按钮，用于选择 SDK 入口。</param>
         /// <param name="e">点击事件，传给结果清理流程。</param>
         private async void Run(object sender, RoutedEventArgs e)
@@ -183,7 +193,10 @@ namespace WpfDemo
             {
                 var input = Snapshot(create);
                 float voxel = (float)Number(Voxel, "体素边长", .1, 1000);
-                int samples = create ? SampleLimit(ModelSamples, "模板采样上限", 50, 3000)
+                // 下拉顺序对应 SDK 从 1 开始的编号，在界面线程固定本次任务的选择。
+                var method = (CoarseMethod)(Algorithm.SelectedIndex + 1);
+                int samples = method != CoarseMethod.Ppf ? (create ? 450 : 2000)
+                            : create ? SampleLimit(ModelSamples, "模板采样上限", 50, 3000)
                                      : SampleLimit(SceneSamples, "场景采样上限", 100, 10000);
                 int numMatches = create ? 0 : SampleLimit(NumMatches, "最多查找数量", 1, 10);
                 double minScore = create ? 0 : Number(Threshold, "最低得分", 0, 1);
@@ -192,14 +205,14 @@ namespace WpfDemo
                 busy = Busy.IsIndeterminate = true;
                 Busy.Visibility = Visibility.Visible;
                 Inputs.IsEnabled = false;
-                Status.Text = create ? "正在加载模板并建立点对索引…" : "正在读取场景并执行配准…";
+                Status.Text = create ? "正在加载模板并创建模型…" : "正在读取场景并执行配准…";
                 var timer = Stopwatch.StartNew();
                 var points = await Task.Run(() => input.Load(!create));
                 long readMs = timer.ElapsedMilliseconds;
                 timer.Restart();
                 if (create)
                 {
-                    model = await Task.Run(() => SurfaceModel.createModel(points, voxel, samples));
+                    model = await Task.Run(() => SurfaceModel.createModel(points, voxel, samples, method));
                     createMs = timer.ElapsedMilliseconds;
                     template = points;
                     ClearScene(sender,e);

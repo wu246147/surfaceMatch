@@ -101,7 +101,7 @@ struct MatchOptions {
     double maxDistance = 35; ///< ICP 和内点评分允许的最近邻距离，单位毫米。
     int pixelStep = 4; ///< 深度图反投影时的像素采样间隔。
     int iterations = 2000; ///< 全局 RANSAC 的最大迭代次数。
-    bool usePpf = false; ///< true 时使用 PPF、GICP 和 RICP 独立流程。
+    bool usePpf = false; ///< 为真时使用共享 GICP 和 RICP 的粗定位流程。
     PpfOptions ppf; ///< 新算法专用配置快照。
     bool createOnly = false; ///< 仅准备模板，不读取相机内参和场景。
     std::shared_ptr<ModelCache> cache; ///< 窗口或批次独有的缓存；调用方保证同一时刻只有一个任务使用。
@@ -135,9 +135,9 @@ struct MatchResult {
     int fineModelVoxelPoints = 0; ///< 精体素降采样后、随机限点前的模板点数；FPFH 模式等于粗体素点数。
     int fineSceneVoxelPoints = 0; ///< 精体素降采样后、随机限点前的场景点数；FPFH 模式等于粗体素点数。
     double coarseVoxelMm = 0; ///< 粗点云体素边长，单位毫米，对应用户输入。
-    double fineVoxelMm = 0; ///< 精点云体素边长，单位毫米；PPF 模式最多为 2。
+    double fineVoxelMm = 0; ///< 精点云体素边长，单位毫米；GICP 流程最多为 2。
     int inliers = 0; ///< 位姿变换后落在距离阈值内的模板点数。
-    std::vector<surface_match::Match> matches; ///< 按覆盖率降序保存的 PPF 候选，首项用于原有单目标显示。
+    std::vector<surface_match::Match> matches; ///< 按覆盖率降序保存的精配准候选，首项用于原有单目标显示。
     double inlierFraction = 0; ///< 内点数相对于模板点数的比例。
     double rmse = std::numeric_limits<double>::infinity(); ///< 内点最近邻距离的均方根，单位毫米。
     bool qualityAccepted = false; ///< 几何指标是否达到启发式筛选标准。
@@ -263,8 +263,9 @@ struct ModelCache {
     size_t coarseCount = 0; ///< 粗体素限点前点数。
     size_t fineCount = 0; ///< 精体素限点前点数。
     Cloud::ConstPtr coarse; ///< 粗匹配模板，最多 7000 点。
+    int method = 1; ///< 缓存的粗定位算法编号，切换算法时重新建模。
     Cloud::ConstPtr fine; ///< 精配准模板，FPFH 模式复用粗模板。
-    std::shared_ptr<const PpfModel> ppf; ///< PPF 模式专用只读点对索引。
+    std::shared_ptr<const PpfModel> ppf; ///< 共享精配准模板，仅 PPF 模式持有点对索引。
     Features::Ptr features; ///< FPFH 模式专用描述子，首次需要全局配准时建立。
 };
 
@@ -283,13 +284,14 @@ bool prepareModel(const MatchOptions& options, ModelCache& cache) {
     if (!options.createOnly && cache.coarse && cache.path == path && cache.size == bytes &&
         cache.modified == modified && cache.voxel == options.voxel &&
         options.usePpf == static_cast<bool>(cache.ppf) &&
-        (!options.usePpf || (cache.samples == options.ppf.modelSamples && cache.angle == options.ppf.angle)))
+        (!options.usePpf || (cache.method == options.ppf.method && cache.samples == options.ppf.modelSamples && cache.angle == options.ppf.angle)))
         return true;
     ModelCache next;
     next.path = path;
     next.size = bytes;
     next.modified = modified;
     next.voxel = options.voxel;
+    next.method = options.ppf.method;
     next.samples = options.ppf.modelSamples;
     next.angle = options.ppf.angle;
     Cloud::Ptr raw(new Cloud);
@@ -572,13 +574,14 @@ MatchResult runMatch(const MatchOptions& options) {
         const double scoreDistance = options.usePpf ? options.ppf.distance : options.maxDistance;
         if (options.usePpf) {
             result.matches = surface_match::find(*prepared.ppf, coarseScene, scene, options.ppf, 0);
-            if (result.matches.empty()) throw std::runtime_error("PPF 未找到有效目标");
+            if (result.matches.empty()) throw std::runtime_error("粗定位未找到有效目标");
             const auto& first = result.matches.front();
             best = first.pose;
             fraction = first.score;
             inliers = first.inliers;
             rmse = first.rmse;
-            result.method = options.ppf.useGpu ? "PPF + GICP + RICP (CUDA)" : "PPF + GICP + RICP";
+            result.method = QStringList{"FPFH", "PPF", "多视角模板", "几何基元"}.at(options.ppf.method)
+                + " + GICP + RICP" + (options.ppf.useGpu ? " (CUDA)" : "");
         } else {
             best = refineIcp(model, scene, Eigen::Matrix4f::Identity(), options.maxDistance);
             fraction = scorePose(model, kd, best, options.maxDistance, inliers, rmse);
@@ -617,7 +620,10 @@ MatchResult runMatch(const MatchOptions& options) {
         saveOutputs(options, camera, rgb, model, scene, result);
         recordStage("保存结果");
     } catch (const std::exception& e) {
-        result.error = QString::fromLocal8Bit(e.what());
+        // 工程按 UTF-8 编译，第三方库若返回本地编码则退回系统代码页。
+        result.error = QString::fromUtf8(e.what());
+        if (result.error.contains(QChar::ReplacementCharacter))
+            result.error = QString::fromLocal8Bit(e.what());
     }
     result.totalMs = timer.elapsed();
     return result;
@@ -800,7 +806,7 @@ private:
 class MatchWindow : public QWidget {
 public:
     /** @brief 创建控件、恢复上次参数并连接异步任务与保存信号。
-     * @details 将点云生成和两种独立的点云匹配参数分组，算法下拉框切换参数页，
+     * @details 将点云生成和四种算法的匹配参数分组，算法下拉框切换参数页，
      * 左侧滚动区显示参数及最佳位姿，右侧在点云模式下仅启用三维页签，底部横跨两栏显示统计和日志。
      * 在界面线程建立嵌套分隔条，允许独立调整参数宽度和日志高度。
      * 后台任务只接收参数快照，避免工作线程访问 GUI 控件。
@@ -854,7 +860,7 @@ public:
         algorithmRow->addWidget(new QLabel("匹配算法"));
         algorithm_ = new QComboBox;
         algorithm_->setObjectName("algorithmSelector");
-        algorithm_->addItems({"FPFH + ICP", "PPF + GICP + RICP"});
+        algorithm_->addItems({"FPFH + ICP", "PPF + GICP + RICP", "多视角模板 + GICP + RICP", "几何基元 + GICP + RICP"});
         algorithmRow->addWidget(algorithm_, 1);
         root->addLayout(algorithmRow);
         auto* parameterStack = new QStackedWidget;
@@ -866,10 +872,11 @@ public:
         fpfhInfo_ = new QLabel;
         matchGrid->addWidget(fpfhInfo_, 1, 0, 1, 4);
         parameterStack->addWidget(matchParameters);
-        auto* ppfParameters = new QGroupBox("PPF + GICP + RICP 参数（毫米）");
+        auto* ppfParameters = new QGroupBox("粗定位 + GICP + RICP 参数（毫米）");
         auto* ppfGrid = new QGridLayout(ppfParameters);
         ppfDistance_ = addDouble(ppfGrid, 0, 0, "精配准最大对应距离", 35, 0.1, 10000, 1);
-        ppfAngle_ = addDouble(ppfGrid, 0, 2, "PPF 角度步长（度）", 15, 5, 45, 1);
+        ppfAngle_ = addDouble(ppfGrid, 0, 2, "角度步长（度）", 15, 5, 45, 1);
+        ppfAngle_->setObjectName("coarseAngle");
         ppfModelSamples_ = addInteger(ppfGrid, 1, 0, "模板采样上限", 450, 50, 3000);
         ppfSceneSamples_ = addInteger(ppfGrid, 1, 2, "场景采样上限", 2000, 100, 10000);
         ppfCandidates_ = addInteger(ppfGrid, 2, 0, "精配准候选数", PpfOptions{}.candidates, 1, 50);
@@ -888,7 +895,14 @@ public:
         root->addWidget(parameterStack);
         maxDistance_->setObjectName("fpfhDistance");
         ppfDistance_->setObjectName("ppfDistance");
-        connect(algorithm_, QOverload<int>::of(&QComboBox::currentIndexChanged), parameterStack, &QStackedWidget::setCurrentIndex);
+        connect(algorithm_, QOverload<int>::of(&QComboBox::currentIndexChanged), parameterStack,
+                // 扩展算法共用精配准页，仅启用当前搜索实际使用的参数。
+                [this, parameterStack](int index) {
+                    parameterStack->setCurrentIndex(index == 0 ? 0 : 1);
+                    ppfModelSamples_->setEnabled(index == 1);
+                    ppfSceneSamples_->setEnabled(index == 1);
+                    ppfAngle_->setEnabled(index != 3);
+                });
         connect(algorithm_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
                 [this] { queueSettingsSave(); });
         auto* actions = new QHBoxLayout;
@@ -1189,7 +1203,7 @@ private:
         maxDistance_->setValue(s.value("maxDistance", 35).toDouble());
         pixelStep_->setValue(s.value("pixelStep", 4).toInt());
         iterations_->setValue(s.value("iterations", 2000).toInt());
-        algorithm_->setCurrentIndex(s.value("algorithm", 0).toInt() == 1 ? 1 : 0);
+        algorithm_->setCurrentIndex(qBound(0, s.value("algorithm", 0).toInt(), 3));
         ppfDistance_->setValue(s.value("ppfDistance", 35).toDouble());
         ppfAngle_->setValue(s.value("ppfAngle", 15).toDouble());
         ppfModelSamples_->setValue(s.value("ppfModelSamples", 450).toInt());
@@ -1289,10 +1303,10 @@ private:
         options.zMax = zMax_->value(); options.voxel = voxel_->value();
         options.maxDistance = maxDistance_->value(); options.pixelStep = pixelStep_->value();
         options.iterations = iterations_->value();
-        options.usePpf = algorithm_->currentIndex() == 1;
+        options.usePpf = algorithm_->currentIndex() != 0;
         options.ppf = {ppfDistance_->value(), ppfAngle_->value(), ppfModelSamples_->value(),
                        ppfSceneSamples_->value(), ppfCandidates_->value(), ppfRobustScale_->value(),
-                       ppfGpu_->isChecked()};
+                       ppfGpu_->isChecked(), algorithm_->currentIndex()};
         options.cache = modelCache_;
         options.createOnly = createOnly;
         create_->setEnabled(false);
@@ -1331,7 +1345,7 @@ private:
             log_->appendPlainText(cloudCountStatus_->text());
             return;
         }
-        // PPF 候选已按得分降序排列，另一算法也将最佳位姿的覆盖率写入同一字段。
+        // 共享精配准流程的候选已按得分降序排列，另一算法也将最佳位姿的覆盖率写入同一字段。
         scoreStatus_->setText(QString("最高匹配得分：%1%").arg(result.inlierFraction * 100.0, 0, 'f', 2));
         log_->appendPlainText(scoreStatus_->text());
         // 按 pose.json 的行列顺序显示，末列前三项为毫米平移量，末行为齐次坐标。
@@ -1372,7 +1386,7 @@ private:
 } // namespace
 
 /** @brief 启动 Qt 测试界面，或批量验证匹配及生成三个页签的界面截图。
- * @details --frames 为同一进程内的多帧查找，先创建一次模板再依次读取子目录。截图模式会模拟点击两个图像页签的中心像素，检查信息栏是否更新；
+ * @details --frames 为同一进程内的多帧查找，先创建一次模板再依次读取子目录。--algorithm 可选 fpfh、ppf、multiview 或 primitive。截图模式会模拟点击两个图像页签的中心像素，检查信息栏是否更新；
  * --scene-ply 指定单帧路径，与 --frames 同用时固定读取各子目录的 3D.ply。显式传入 Z 边界时启用点云裁剪。批量模式使用与界面相同的几何算法并打印各阶段耗时与点数。
  * @param argc 传入 Qt 的命令行参数数量。
  * @param argv 传入 Qt 的命令行参数数组；--batch 后可提供输入和数值参数。
@@ -1413,7 +1427,11 @@ int main(int argc, char** argv) {
             else if (key == "--max-distance") options.maxDistance = value.toDouble();
             else if (key == "--pixel-step") options.pixelStep = value.toInt();
             else if (key == "--iterations") options.iterations = value.toInt();
-            else if (key == "--algorithm" && (value == "ppf" || value == "fpfh")) options.usePpf = value == "ppf";
+            else if (key == "--algorithm") {
+                options.ppf.method = QStringList{"fpfh", "ppf", "multiview", "primitive"}.indexOf(value);
+                if (options.ppf.method < 0) { std::cerr << "未知粗定位算法\n"; return 2; }
+                options.usePpf = options.ppf.method != 0;
+            }
             else if (key == "--ppf-distance") options.ppf.distance = value.toDouble();
             else if (key == "--ppf-angle") options.ppf.angle = value.toDouble();
             else if (key == "--ppf-model-samples") options.ppf.modelSamples = value.toInt();
@@ -1510,8 +1528,15 @@ int main(int argc, char** argv) {
                             !fpfh->isVisible() && gpu->isVisible() &&
                             gpu->isEnabled() == gpuRegistrationAvailable();
         const bool secondSaved = window.grab().save(QDir(directory).filePath("ppf.png"));
+        auto* angle = window.findChild<QDoubleSpinBox*>("coarseAngle");
+        selector->setCurrentIndex(2);
+        bool extended = angle && angle->isEnabled() && stack->currentIndex() == 1 &&
+                        selector->currentText().contains("多视角") && ppf->isVisible();
+        selector->setCurrentIndex(3);
+        extended = extended && !angle->isEnabled() && stack->currentIndex() == 1 &&
+                   selector->currentText().contains("几何基元") && ppf->isVisible();
         selector->setCurrentIndex(0);
-        const bool retained = fpfh->value() == 23 && ppf->value() == 41 && gpu->isChecked() == gpu->isEnabled();
+        const bool retained = extended && fpfh->value() == 23 && ppf->value() == 41 && gpu->isChecked() == gpu->isEnabled();
         fpfh->setValue(originalFpfh); ppf->setValue(originalPpf);
         gpu->setChecked(originalGpu);
         selector->setCurrentIndex(originalIndex);

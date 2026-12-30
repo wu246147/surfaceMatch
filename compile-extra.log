@@ -1,0 +1,7 @@
+适用于 .NET Framework MSBuild 版本 17.14.51+25f168cee
+
+  surface_match_cuda.vcxproj -> C:\Users\241201238\Documents\ChatGPT\surface match\build-gpu\Release\surface_match_cuda.lib
+  qt_match.cpp
+    正在创建库 C:/Users/241201238/Documents/ChatGPT/surface match/build-gpu/Release/rgbd_match_gui.lib 和对象 C:/Users/241201238/Documents/ChatGPT/surface match/build-gpu/Release/rgbd_match_gui.exp
+LINK : warning LNK4098: 默认库“LIBCMT”与其他库的使用冲突；请使用 /NODEFAULTLIB:library [C:\Users\241201238\Documents\ChatGPT\surface match\build-gpu\rgbd_match_gui.vcxproj]
+  rgbd_match_gui.vcxproj -> C:\Users\241201238\Documents\ChatGPT\surface match\build-gpu\Release\rgbd_match_gui.exe

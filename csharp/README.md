@@ -1,5 +1,7 @@
 # SurfaceMatching 点云匹配包
 
+旧版调用默认使用 PPF。新重载 `SurfaceModel.createModel(xyz, voxel, 450, CoarseMethod.MultiView)` 支持 Ppf、MultiView 和 Primitive。算法在创建模型时确定，切换前请释放旧模型。请配套更新托管库、原生库及随包提供的 OpenCV 运行库。
+
 在 Windows x64、.NET Framework 4.8、已安装 VC++ x64 运行库的环境下，从控制台运行 Demo.exe。示例使用合成点云，不会连接相机或机器人。
 
 项目平台选 x64，引用 SurfaceMatching.dll，把包内全部 DLL 放到应用 EXE 同目录。Program.cs 为调用示例。若改为直接引入 SurfaceModel.cs，请勿同时引用同名托管库。

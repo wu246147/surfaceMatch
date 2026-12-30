@@ -1,6 +1,9 @@
 #include <pcl/common/centroid.h>
 #include <pcl/filters/voxel_grid.h>
 #include "ppf_match.h"
+#ifdef SURFACE_EXTRA_METHODS
+#include "coarse_match.h"
+#endif
 #include "gpu_nearest.h"
 #include <pcl/features/normal_3d_omp.h>
 #include <pcl/filters/random_sample.h>
@@ -243,7 +246,7 @@ struct PpfModel {
     std::map<std::array<int,4>, std::vector<PairEntry>> pairs; ///< 每种离散特征对应的模板点对。
 };
 
-/** @brief 预计算模板有向点对，供同一模型的后续多帧查找复用。
+/** @brief 准备共享协方差，仅在 PPF 模式预计算模板有向点对，供同一模型的后续多帧查找复用。
  * @param model 粗模板点云，毫米单位，至少包含20个有效点供 GICP 计算协方差。
  * @param fineModel 同一模板的精配准点云，单位毫米，至少包含100个有限点，建模后须保持只读。
  * @param voxel 粗体素边长，毫米，必须为正。
@@ -261,6 +264,10 @@ std::shared_ptr<const PpfModel> createPpfModel(const Cloud::ConstPtr& model, con
     prepared->fineModel = fineModel;
     prepared->covariances = TemplateGicp{}.prepareSource(model);
     prepared->voxel = voxel;
+#ifdef SURFACE_EXTRA_METHODS
+    // 投影及基元搜索直接使用模板点云，避免构建无关的二次规模点对表。
+    if (options.method != 1) return prepared;
+#endif
     prepared->points = oriented(model, voxel, options.modelSamples);
     const auto& m = prepared->points;
     if (m.size() < 10) throw std::runtime_error("PPF 模板有效法向点不足");
@@ -331,7 +338,7 @@ std::vector<std::array<size_t,2>> votePeaks(const PpfModel& prepared,
 }
 
 /** @brief 复用调用方的粗细场景采样，避免界面重复构建点云，评分规则与单点云入口一致。
- * @details 按参考点并行投票，按质心分组轮选候选，最终按场景支持点重叠去重，按原顺序串行评分，避免共享可变的 GPU 查询缓冲。每帧独立持有工作区。
+ * @details 按所选算法生成候选，PPF 按参考点并行投票。按质心分组轮选候选，最终按场景支持点重叠去重，按原顺序串行评分，避免共享可变的 GPU 查询缓冲。每帧独立持有工作区。
  * @param prepared 有效只读模板索引。
  * @param scene 有限粗场景点，至少二十点，毫米，调用期间只读。
  * @param fineScene 同坐标系精场景，至少一百个有限点，毫米，调用期间只读。
@@ -348,30 +355,38 @@ std::vector<surface_match::Match> surface_match::find(const PpfModel& prepared,
         throw std::runtime_error("PPF 参数无效");
     const auto& model = prepared.model;
     const auto& fineModel = prepared.fineModel;
-    const auto& m = prepared.points;
-    const double voxel = prepared.voxel;
-    const int bins = prepared.bins;
-    const float angle = prepared.angle;
-    const auto s = oriented(scene, voxel, options.sceneSamples);
-    if (s.size() < 10) throw std::runtime_error("PPF 场景有效法向点不足");
     std::vector<Candidate> proposals;
     pcl::KdTreeFLANN<pcl::PointXYZ> tree;
     tree.setInputCloud(scene);
     auto gpu = options.useGpu ? makeGpuSearch(model, scene) : nullptr;
-    const size_t step = std::max<size_t>(1, s.size() / 120);
-    const auto peaks = votePeaks(prepared, s, step);
-    proposals.reserve(2 * peaks.size());
-    for (size_t row = 0; row < peaks.size(); ++row) {
-        const size_t i = row * step;
-        for (const size_t index : peaks[row]) {
-            if (index == m.size() * bins) break;
-            const auto& reference = m[index / bins];
-            const Eigen::Matrix3f rotation = s[i].frame.transpose() *
-                Eigen::AngleAxisf((index % bins) * angle, Eigen::Vector3f::UnitX()).toRotationMatrix() * reference.frame;
-            Eigen::Matrix4f pose = Eigen::Matrix4f::Identity();
-            pose.block<3,3>(0,0) = rotation;
-            pose.block<3,1>(0,3) = s[i].p - rotation * reference.p;
+    const double voxel = prepared.voxel;
+#ifdef SURFACE_EXTRA_METHODS
+    if (options.method != 1) {
+        for (const auto& pose : coarsePoses(*model, *scene, voxel, options))
             proposals.push_back({pose, support(model, tree, pose, options.distance, gpu.get())});
+    } else
+#endif
+    {
+        const auto& m = prepared.points;
+        const int bins = prepared.bins;
+        const float angle = prepared.angle;
+        const auto s = oriented(scene, voxel, options.sceneSamples);
+        if (s.size() < 10) throw std::runtime_error("PPF 场景有效法向点不足");
+        const size_t step = std::max<size_t>(1, s.size() / 120);
+        const auto peaks = votePeaks(prepared, s, step);
+        proposals.reserve(2 * peaks.size());
+        for (size_t row = 0; row < peaks.size(); ++row) {
+            const size_t i = row * step;
+            for (const size_t index : peaks[row]) {
+                if (index == m.size() * bins) break;
+                const auto& reference = m[index / bins];
+                const Eigen::Matrix3f rotation = s[i].frame.transpose() *
+                    Eigen::AngleAxisf((index % bins) * angle, Eigen::Vector3f::UnitX()).toRotationMatrix() * reference.frame;
+                Eigen::Matrix4f pose = Eigen::Matrix4f::Identity();
+                pose.block<3,3>(0,0) = rotation;
+                pose.block<3,1>(0,3) = s[i].p - rotation * reference.p;
+                proposals.push_back({pose, support(model, tree, pose, options.distance, gpu.get())});
+            }
         }
     }
     if (proposals.empty()) return {};

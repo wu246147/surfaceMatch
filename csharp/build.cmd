@@ -8,6 +8,7 @@ cmake -S . -B build-csharp -G "Visual Studio 17 2022" -A x64 -T v142 -DSURFACE_M
 cmake --build build-csharp --config Release --target SurfaceMatchNative || exit /b 1
 if not exist "%DST%" mkdir "%DST%"
 copy /y build-csharp\Release\SurfaceMatchNative.dll "%DST%\" || exit /b 1
+copy /y build-csharp\Release\opencv_*.dll "%DST%\" || exit /b 1
 for %%i in (common features filters kdtree octree sample_consensus search) do (
     copy /y "%PCL_ROOT%\bin\pcl_%%i.dll" "%DST%\" || exit /b 1
 )
@@ -17,5 +18,7 @@ copy /y csharp\README.md "%DST%\" || exit /b 1
 "%CSC%" /nologo /platform:x64 /r:"%DST%\SurfaceMatching.dll" /out:"%DST%\Demo.exe" csharp\Program.cs || exit /b 1
 "%DST%\Demo.exe" || exit /b 1
 cd /d "%DST%" || exit /b 1
-cmake -E tar cf ..\SurfaceMatch-x64.zip --format=zip -- Demo.exe SurfaceMatching.dll SurfaceMatchNative.dll pcl_common.dll pcl_features.dll pcl_filters.dll pcl_kdtree.dll pcl_octree.dll pcl_sample_consensus.dll pcl_search.dll Program.cs SurfaceModel.cs README.md
+set "CV_DLLS="
+for %%i in (opencv_*.dll) do call set "CV_DLLS=%%CV_DLLS%% %%i"
+cmake -E tar cf ..\SurfaceMatch-x64.zip --format=zip -- Demo.exe %CV_DLLS% SurfaceMatching.dll SurfaceMatchNative.dll pcl_common.dll pcl_features.dll pcl_filters.dll pcl_kdtree.dll pcl_octree.dll pcl_sample_consensus.dll pcl_search.dll Program.cs SurfaceModel.cs README.md
 exit /b %errorlevel%

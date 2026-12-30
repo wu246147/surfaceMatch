@@ -1,4 +1,4 @@
-﻿<Window x:Class="WpfDemo.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:WpfDemo"
+<Window x:Class="WpfDemo.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:WpfDemo"
  Title="点云匹配测试  ·  WPF" Width="1310" Height="880" MinWidth="1010" MinHeight="660" WindowStartupLocation="CenterScreen" Background="#EDF1F6" Foreground="#182C44" FontFamily="Microsoft YaHei UI" FontSize="13" UseLayoutRounding="True">
  <Window.Resources>
   <Style TargetType="TextBox"><Setter Property="Padding" Value="6,4"/><Setter Property="Margin" Value="3"/><Setter Property="BorderBrush" Value="#CCD6E0"/><Setter Property="VerticalContentAlignment" Value="Center"/></Style>
@@ -48,6 +48,14 @@
      </DockPanel>
      <UniformGrid Columns="4" Name="ZPanel"><Label Content="最小 Z"/><TextBox Name="ZMin" Text="1900"/><Label Content="最大 Z"/><TextBox Name="ZMax" Text="2700"/></UniformGrid>
      <TextBlock Style="{StaticResource Section}" Text="02   匹配参数"/>
+     <DockPanel>
+      <Label Content="粗定位算法"/>
+      <ComboBox Name="Algorithm" Margin="3" Padding="6,5" SelectionChanged="SwitchAlgorithm">
+       <ComboBoxItem>ppf</ComboBoxItem>
+       <ComboBoxItem>多视角模板</ComboBoxItem>
+       <ComboBoxItem>几何基元</ComboBoxItem>
+      </ComboBox>
+     </DockPanel>
      <UniformGrid Columns="4"><Label Content="体素 (mm)"/><TextBox Name="Voxel" Text="6" TextChanged="InvalidateModel"/><Label Content="距离 (mm)" ToolTip="精配准最大对应距离"/><TextBox Name="Distance" Text="35"/><Label Content="最低得分"/><TextBox Name="Threshold" Text="0.6"/><Label Content="最多查找"/><TextBox Name="NumMatches" Text="5" ToolTip="最多返回的产品数量（1–10），下次查找生效"/></UniformGrid>
      <UniformGrid Columns="4">
       <TextBlock Margin="4,0,0,0" Text="模板采样上限"/>

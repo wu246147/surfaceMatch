@@ -15,6 +15,9 @@ struct PpfOptions {
     int candidates = 4; ///< 最多进入局部配准的候选位姿数，默认为4。
     double robustScale = 4; ///< 最终 Huber 鲁棒损失尺度，毫米。
     bool useGpu = false; ///< 选择 CUDA 批量最近邻搜索；设备不可用时报告错误。
+#ifdef SURFACE_EXTRA_METHODS
+    int method = 1; ///< 界面算法编号，1 为点对投票，2 为多视角，3 为平面基元。
+#endif
 };
 
 /** @brief 持有按固定体素、模板采样数和角度量化生成的只读 PPF 模型。
